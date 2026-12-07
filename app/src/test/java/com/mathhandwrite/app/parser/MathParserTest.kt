@@ -487,7 +487,7 @@ class MathParserTest {
             "\\frac{a}{b} = c",
             "$$",
             "后文",
-            "$$x^{2}$$"
+            "\$\$x^{2}\$\$"
         ).joinToString("\n")
 
         val blocks = MarkdownLatexParser.parse(md)
