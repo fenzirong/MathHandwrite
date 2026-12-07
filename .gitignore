@@ -1,0 +1,37 @@
+*.iml
+.gradle
+/local.properties
+/.idea
+.DS_Store
+/build
+/captures
+.externalNativeBuild
+.cxx
+local.properties
+*.hprof
+*.apk
+*.aab
+*.ap_
+*.dex
+*.class
+bin/
+gen/
+out/
+release/
+.gradle-cache/
+.kotlin/
+build/
+obj/
+*.log
+*.swp
+*.swo
+
+# IntelliJ / Android Studio
+.idea/*
+!.idea/runConfigurations.xml
+*.iws
+*.ipr
+*~
+
+# Do not ignore bundled handwriting fonts
+!app/src/main/assets/fonts/*.ttf

@@ -1,0 +1,1159 @@
+package com.mathhandwrite.app.renderer
+
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.graphics.Path
+import com.mathhandwrite.app.model.AccentType
+import com.mathhandwrite.app.model.MathNode
+import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.random.Random
+
+/**
+ * Handwriting-flavoured layout and painting of [MathNode] trees.
+ *
+ * The engine is deliberately state-free: every measurement and every stroke is
+ * derived from the arguments alone, so the box reserved by [measure] is exactly
+ * the box painted by [draw]. That property is what lets the line breaker in
+ * `HandwritingRenderer` reserve space before anything is rasterized.
+ *
+ * All metrics are baseline-relative: [MathMetrics.ascent] is the distance above
+ * the baseline (positive up), [MathMetrics.descent] the distance below it.
+ */
+object MathLayoutEngine {
+
+    /** Measurement result for one node, relative to its baseline. */
+    data class MathMetrics(val width: Float, val ascent: Float, val descent: Float) {
+        val height: Float get() = ascent + descent
+    }
+
+    // --- typographic constants -------------------------------------------
+    private const val SCRIPT_SCALE = 0.68f
+    private const val FRACTION_PART_SCALE = 0.82f
+    private const val MATRIX_CELL_SCALE = 0.88f
+    private const val LIMIT_SCALE = 0.55f
+    private const val ROOT_INDEX_SCALE = 0.50f
+
+    // Paths are allocated per drawing helper rather than shared on the object,
+    // so concurrent renders on different threads cannot corrupt each other.
+
+    // =====================================================================
+    // Public API
+    // =====================================================================
+
+    /**
+     * Measures [node] as it would be drawn at [baseTextSizePx].
+     *
+     * [paint] supplies glyph metrics and is fully restored before returning, so
+     * callers may reuse it immediately.
+     */
+    fun measure(node: MathNode, baseTextSizePx: Float, paint: Paint): MathMetrics {
+        val base = baseTextSizePx.coerceAtLeast(1f)
+        val saved = capture(paint)
+        return try {
+            paint.isAntiAlias = true
+            measureNode(node, base, paint)
+        } finally {
+            restore(paint, saved)
+        }
+    }
+
+    /**
+     * Draws [node] with the left edge of its box at [x] and its baseline at
+     * [baselineY].
+     *
+     * @param jitterIntensity 0 = mechanical, 1 = natural handwriting wobble.
+     * @param rng deterministic source for glyph jitter and stroke wobble.
+     */
+    fun draw(
+        canvas: Canvas,
+        node: MathNode,
+        x: Float,
+        baselineY: Float,
+        baseTextSizePx: Float,
+        paint: Paint,
+        jitterIntensity: Float,
+        rng: Random
+    ) {
+        val base = baseTextSizePx.coerceAtLeast(1f)
+        val jitter = jitterIntensity.coerceIn(0f, 2f)
+        val saved = capture(paint)
+        try {
+            paint.isAntiAlias = true
+            drawNode(canvas, node, x, baselineY, base, paint, jitter, rng)
+        } finally {
+            restore(paint, saved)
+        }
+    }
+
+    // =====================================================================
+    // Measurement
+    // =====================================================================
+
+    private fun measureNode(node: MathNode, base: Float, paint: Paint): MathMetrics = when (node) {
+        is MathNode.Row -> {
+            var width = 0f
+            var ascent = 0f
+            var descent = 0f
+            for (child in node.children) {
+                val m = measureNode(child, base, paint)
+                width += m.width
+                ascent = max(ascent, m.ascent)
+                descent = max(descent, m.descent)
+            }
+            MathMetrics(width, ascent, descent)
+        }
+
+        is MathNode.Text -> measureRun(node.text, base, paint, node.isItalic, node.isBold)
+        is MathNode.Symbol -> measureRun(node.unicode, base, paint, false, false)
+        is MathNode.Space -> MathMetrics(max(0f, node.widthEm) * base, 0f, 0f)
+        is MathNode.Fraction -> fractionLayout(node, base, paint).metrics
+        is MathNode.Sqrt -> sqrtLayout(node, base, paint).metrics
+        is MathNode.Script -> scriptLayout(node, base, paint).metrics
+        is MathNode.BigOp -> bigOpLayout(node, base, paint).metrics
+        is MathNode.Delimited -> delimitedLayout(node, base, paint).metrics
+        is MathNode.Matrix -> matrixLayout(node, base, paint).metrics
+        is MathNode.Accent -> accentLayout(node, base, paint).metrics
+    }
+
+    // =====================================================================
+    // Drawing
+    // =====================================================================
+
+    private fun drawNode(
+        canvas: Canvas,
+        node: MathNode,
+        x: Float,
+        baselineY: Float,
+        base: Float,
+        paint: Paint,
+        jitter: Float,
+        rng: Random
+    ): MathMetrics = when (node) {
+        is MathNode.Row -> {
+            var cursor = x
+            var ascent = 0f
+            var descent = 0f
+            for (child in node.children) {
+                val m = drawNode(canvas, child, cursor, baselineY, base, paint, jitter, rng)
+                cursor += m.width
+                ascent = max(ascent, m.ascent)
+                descent = max(descent, m.descent)
+            }
+            MathMetrics(cursor - x, ascent, descent)
+        }
+
+        is MathNode.Text -> {
+            drawRun(canvas, node.text, x, baselineY, base, paint, jitter, rng, node.isItalic, node.isBold)
+            measureRun(node.text, base, paint, node.isItalic, node.isBold)
+        }
+
+        is MathNode.Symbol -> {
+            drawRun(canvas, node.unicode, x, baselineY, base, paint, jitter, rng, false, false)
+            measureRun(node.unicode, base, paint, false, false)
+        }
+
+        is MathNode.Space -> MathMetrics(max(0f, node.widthEm) * base, 0f, 0f)
+
+        is MathNode.Fraction -> {
+            val layout = fractionLayout(node, base, paint)
+            val partSize = base * FRACTION_PART_SCALE
+            drawNode(
+                canvas, node.numerator,
+                x + (layout.width - layout.numMetrics.width) / 2f,
+                baselineY + layout.numBaseline, partSize, paint, jitter, rng
+            )
+            drawNode(
+                canvas, node.denominator,
+                x + (layout.width - layout.denMetrics.width) / 2f,
+                baselineY + layout.denBaseline, partSize, paint, jitter, rng
+            )
+            drawFractionBar(canvas, x, baselineY, layout, paint, jitter, rng)
+            layout.metrics
+        }
+
+        is MathNode.Sqrt -> {
+            val layout = sqrtLayout(node, base, paint)
+            node.index?.let { index ->
+                drawNode(
+                    canvas, index,
+                    x + layout.hookWidth * 0.06f,
+                    baselineY + layout.indexBaseline,
+                    base * ROOT_INDEX_SCALE,
+                    paint, jitter, rng
+                )
+            }
+            drawNode(
+                canvas, node.radicand,
+                x + layout.hookWidth,
+                baselineY + layout.radicandBaseline,
+                base, paint, jitter, rng
+            )
+            drawRadical(canvas, x, baselineY, layout, base, paint, jitter, rng)
+            layout.metrics
+        }
+
+        is MathNode.Script -> {
+            val layout = scriptLayout(node, base, paint)
+            drawNode(canvas, node.base, x, baselineY, base, paint, jitter, rng)
+            val scriptX = x + layout.baseMetrics.width + base * 0.03f
+            node.sup?.let {
+                drawNode(
+                    canvas, it, scriptX, baselineY + layout.supBaseline,
+                    base * SCRIPT_SCALE, paint, jitter, rng
+                )
+            }
+            node.sub?.let {
+                drawNode(
+                    canvas, it, scriptX, baselineY + layout.subBaseline,
+                    base * SCRIPT_SCALE, paint, jitter, rng
+                )
+            }
+            layout.metrics
+        }
+
+        is MathNode.BigOp -> {
+            val layout = bigOpLayout(node, base, paint)
+            val limitSize = if (layout.verticalLimits) base * LIMIT_SCALE else base * SCRIPT_SCALE
+
+            if (layout.verticalLimits) {
+                node.upper?.let { upper ->
+                    layout.upperBaseline?.let { upBase ->
+                        val w = layout.upperMetrics?.width ?: 0f
+                        drawNode(
+                            canvas, upper,
+                            x + (layout.width - w) / 2f,
+                            baselineY + upBase, limitSize, paint, jitter, rng
+                        )
+                    }
+                }
+                drawNode(
+                    canvas, MathNode.Symbol(node.symbol),
+                    x + layout.opOffset, baselineY,
+                    layout.opSize, paint, jitter, rng
+                )
+                node.lower?.let { lower ->
+                    layout.lowerBaseline?.let { lowBase ->
+                        val w = layout.lowerMetrics?.width ?: 0f
+                        drawNode(
+                            canvas, lower,
+                            x + (layout.width - w) / 2f,
+                            baselineY + lowBase, limitSize, paint, jitter, rng
+                        )
+                    }
+                }
+            } else {
+                drawNode(
+                    canvas, MathNode.Symbol(node.symbol),
+                    x, baselineY,
+                    layout.opSize, paint, jitter, rng
+                )
+                val limitX = x + layout.opMetrics.width + base * 0.05f
+                node.upper?.let { upper ->
+                    layout.upperBaseline?.let { upBase ->
+                        drawNode(canvas, upper, limitX, baselineY + upBase, limitSize, paint, jitter, rng)
+                    }
+                }
+                node.lower?.let { lower ->
+                    layout.lowerBaseline?.let { lowBase ->
+                        drawNode(canvas, lower, limitX, baselineY + lowBase, limitSize, paint, jitter, rng)
+                    }
+                }
+            }
+            layout.metrics
+        }
+
+        is MathNode.Delimited -> {
+            val layout = delimitedLayout(node, base, paint)
+            drawDelimiter(
+                canvas, node.left, x, baselineY + layout.centerY, layout.delimHeight,
+                base, paint, jitter, rng
+            )
+            drawNode(
+                canvas, node.content,
+                x + layout.leftWidth + layout.padding,
+                baselineY, base, paint, jitter, rng
+            )
+            drawDelimiter(
+                canvas, node.right,
+                x + layout.width - layout.rightWidth,
+                baselineY + layout.centerY, layout.delimHeight,
+                base, paint, jitter, rng
+            )
+            layout.metrics
+        }
+
+        is MathNode.Matrix -> {
+            val layout = matrixLayout(node, base, paint)
+            if (layout.rowBaselines.isNotEmpty()) {
+                drawDelimiter(
+                    canvas, node.leftDelim, x, baselineY + layout.centerY, layout.delimHeight,
+                    base, paint, jitter, rng
+                )
+                for (r in node.rows.indices) {
+                    if (r >= layout.rowBaselines.size) continue
+                    val rowCells = node.rows[r]
+                    val xs = layout.cellX.getOrNull(r) ?: continue
+                    for (c in rowCells.indices) {
+                        if (c >= xs.size) continue
+                        drawNode(
+                            canvas, rowCells[c],
+                            x + xs[c], baselineY + layout.rowBaselines[r],
+                            base * MATRIX_CELL_SCALE,
+                            paint, jitter, rng
+                        )
+                    }
+                }
+                drawDelimiter(
+                    canvas, node.rightDelim,
+                    x + layout.contentRight,
+                    baselineY + layout.centerY, layout.delimHeight,
+                    base, paint, jitter, rng
+                )
+            }
+            layout.metrics
+        }
+
+        is MathNode.Accent -> {
+            val layout = accentLayout(node, base, paint)
+            drawNode(canvas, node.content, x, baselineY, base, paint, jitter, rng)
+            drawAccentMark(canvas, node.type, x, baselineY, layout, base, paint, jitter, rng)
+            layout.metrics
+        }
+    }
+
+    // =====================================================================
+    // Glyph layer
+    // =====================================================================
+
+    private fun measureRun(
+        text: String,
+        size: Float,
+        paint: Paint,
+        italic: Boolean,
+        bold: Boolean
+    ): MathMetrics {
+        if (text.isEmpty()) return MathMetrics(0f, 0f, 0f)
+        paint.textSize = size
+        paint.textSkewX = if (italic) -0.18f else 0f
+        paint.isFakeBoldText = bold
+        val fm = paint.fontMetrics
+        val advance = advanceOf(text, paint)
+        val ascent = max(-fm.ascent, size * 0.62f)
+        val descent = max(fm.descent, size * 0.20f)
+        return MathMetrics(advance, ascent, descent)
+    }
+
+    /** Sum of per-character advances, matching [drawRun] exactly. */
+    private fun advanceOf(text: String, paint: Paint): Float {
+        if (text.isEmpty()) return 0f
+        val widths = FloatArray(text.length)
+        paint.getTextWidths(text, widths)
+        var sum = 0f
+        for (i in widths.indices) sum += widths[i]
+        return sum
+    }
+
+    /**
+     * Draws [text] one glyph at a time with handwriting jitter: a sub-pixel
+     * offset, a rotation within ±2.5°, and ink alpha between 215 and 255.
+     */
+    private fun drawRun(
+        canvas: Canvas,
+        text: String,
+        x: Float,
+        baselineY: Float,
+        size: Float,
+        paint: Paint,
+        jitter: Float,
+        rng: Random,
+        italic: Boolean,
+        bold: Boolean
+    ) {
+        if (text.isEmpty()) return
+        paint.textSize = size
+        paint.style = Paint.Style.FILL
+        paint.textAlign = Paint.Align.LEFT
+        paint.textSkewX = if (italic) -0.18f else 0f
+        paint.isFakeBoldText = bold
+        paint.shader = null
+        paint.pathEffect = null
+
+        val widths = FloatArray(text.length)
+        paint.getTextWidths(text, widths)
+
+        val maxAngle = 2.5f * jitter
+        val offsetScale = size * 0.030f * jitter
+        var cursor = x
+
+        for (i in text.indices) {
+            val advance = widths[i]
+            val ch = text[i].toString()
+            if (advance <= 0f && text[i].isWhitespace()) {
+                cursor += advance
+                continue
+            }
+            val dx = (rng.nextFloat() - 0.5f) * 2f * offsetScale
+            val dy = (rng.nextFloat() - 0.5f) * 2f * offsetScale
+            val angle = (rng.nextFloat() - 0.5f) * 2f * maxAngle
+            paint.alpha = 215 + rng.nextInt(0, 41)
+
+            canvas.save()
+            if (abs(angle) > 0.01f) canvas.rotate(angle, cursor + advance / 2f, baselineY)
+            canvas.drawText(ch, cursor + dx, baselineY + dy, paint)
+            canvas.restore()
+
+            cursor += advance
+        }
+
+        paint.alpha = 255
+        paint.isFakeBoldText = false
+        paint.textSkewX = 0f
+    }
+
+    // =====================================================================
+    // Fraction
+    // =====================================================================
+
+    private class FractionLayout(
+        val numMetrics: MathMetrics,
+        val denMetrics: MathMetrics,
+        val barY: Float,
+        val numBaseline: Float,
+        val denBaseline: Float,
+        val width: Float,
+        val metrics: MathMetrics
+    )
+
+    private fun fractionLayout(node: MathNode.Fraction, base: Float, paint: Paint): FractionLayout {
+        val partSize = base * FRACTION_PART_SCALE
+        val numMetrics = measureNode(node.numerator, partSize, paint)
+        val denMetrics = measureNode(node.denominator, partSize, paint)
+
+        val pad = base * 0.16f
+        val contentWidth = max(numMetrics.width, denMetrics.width)
+        val width = max(contentWidth + pad * 2f, base * 0.55f)
+
+        val barY = -base * 0.30f
+        val gap = base * 0.15f
+        val numBaseline = barY - gap - numMetrics.descent
+        val denBaseline = barY + gap + denMetrics.ascent
+
+        val ascent = -numBaseline + numMetrics.ascent
+        val descent = denBaseline + denMetrics.descent
+
+        return FractionLayout(
+            numMetrics = numMetrics,
+            denMetrics = denMetrics,
+            barY = barY,
+            numBaseline = numBaseline,
+            denBaseline = denBaseline,
+            width = width,
+            metrics = MathMetrics(width, max(ascent, base * 0.62f), max(descent, base * 0.34f))
+        )
+    }
+
+    // Layouts are computed baseline-relative (baseline = 0) so they can be
+    // measured once and then translated to any baseline at draw time.
+    private fun drawFractionBar(
+        canvas: Canvas,
+        x: Float,
+        baselineY: Float,
+        layout: FractionLayout,
+        paint: Paint,
+        jitter: Float,
+        rng: Random
+    ) {
+        val startX = x
+        val endX = x + layout.width
+        val barY = baselineY + layout.barY
+        val wobble = (rng.nextFloat() - 0.5f) * 2.2f * jitter
+        val midX = (startX + endX) / 2f
+
+        beginStroke(paint, max(1.4f, layout.width * 0.012f + 1.1f), 236)
+        val path = Path()
+        path.reset()
+        path.moveTo(startX, barY + wobble * 0.4f)
+        path.quadTo(midX, barY + wobble, endX, barY - wobble * 0.35f)
+        canvas.drawPath(path, paint)
+        paint.alpha = 255
+    }
+
+    // =====================================================================
+    // Radical
+    // =====================================================================
+
+    private class SqrtLayout(
+        val radicandMetrics: MathMetrics,
+        val indexMetrics: MathMetrics?,
+        val indexBaseline: Float,
+        val radicandBaseline: Float,
+        val hookWidth: Float,
+        val barY: Float,
+        val width: Float,
+        val metrics: MathMetrics
+    )
+
+    private fun sqrtLayout(node: MathNode.Sqrt, base: Float, paint: Paint): SqrtLayout {
+        val radicandMetrics = measureNode(node.radicand, base, paint)
+        val pad = base * 0.14f
+        val hookWidth = base * 0.62f
+
+        val contentTop = -radicandMetrics.ascent
+        val barY = contentTop - base * 0.12f
+
+        val indexMetrics = node.index?.let { measureNode(it, base * ROOT_INDEX_SCALE, paint) }
+        val indexBaseline = contentTop + (indexMetrics?.descent ?: 0f) * 0.15f
+
+        val width = hookWidth + radicandMetrics.width + pad
+        val topMost = min(barY, indexBaseline - (indexMetrics?.ascent ?: 0f) + base * 0.02f)
+        val ascent = -topMost
+        val descent = radicandMetrics.descent + base * 0.10f
+
+        return SqrtLayout(
+            radicandMetrics = radicandMetrics,
+            indexMetrics = indexMetrics,
+            indexBaseline = indexBaseline,
+            radicandBaseline = 0f,
+            hookWidth = hookWidth,
+            barY = barY,
+            width = width,
+            metrics = MathMetrics(width, max(ascent, base * 0.55f), max(descent, base * 0.22f))
+        )
+    }
+
+    private fun drawRadical(
+        canvas: Canvas,
+        x: Float,
+        baselineY: Float,
+        layout: SqrtLayout,
+        base: Float,
+        paint: Paint,
+        jitter: Float,
+        rng: Random
+    ) {
+        val height = max(layout.radicandMetrics.height, base)
+        val strokeWidth = max(1.6f, height * 0.028f)
+        beginStroke(paint, strokeWidth, 238)
+
+        val barY = baselineY + layout.barY
+        val notchBottom = baselineY + layout.radicandMetrics.descent * 0.55f
+        val midX = x + layout.hookWidth * 0.42f
+        val topX = x + layout.hookWidth
+        val wobble = (rng.nextFloat() - 0.5f) * 1.8f * jitter
+        val endX = x + layout.width
+
+        val path = Path()
+        path.reset()
+        // Lead-in stroke, the V notch, then the roof bar.
+        path.moveTo(x + layout.hookWidth * 0.06f, barY + height * 0.52f)
+        path.lineTo(midX, notchBottom + wobble)
+        path.lineTo(topX - layout.hookWidth * 0.10f, barY - wobble * 0.5f)
+        path.lineTo(endX - base * 0.10f, barY)
+        canvas.drawPath(path, paint)
+
+        // Small overshoot tick at the roof end, as a pen would leave behind.
+        path.reset()
+        path.moveTo(endX - base * 0.10f, barY)
+        path.lineTo(endX, barY + height * 0.02f)
+        canvas.drawPath(path, paint)
+
+        paint.alpha = 255
+    }
+
+    // =====================================================================
+    // Script
+    // =====================================================================
+
+    private class ScriptLayout(
+        val baseMetrics: MathMetrics,
+        val supBaseline: Float,
+        val subBaseline: Float,
+        val metrics: MathMetrics
+    )
+
+    private fun scriptLayout(node: MathNode.Script, base: Float, paint: Paint): ScriptLayout {
+        val baseMetrics = measureNode(node.base, base, paint)
+        val scriptSize = base * SCRIPT_SCALE
+
+        val supBaseline = -base * 0.44f
+        val subBaseline = base * 0.14f
+
+        val supMetrics = node.sup?.let { measureNode(it, scriptSize, paint) }
+        val subMetrics = node.sub?.let { measureNode(it, scriptSize, paint) }
+
+        val scriptWidth = max(supMetrics?.width ?: 0f, subMetrics?.width ?: 0f)
+        val width = baseMetrics.width + if (scriptWidth > 0f) scriptWidth + base * 0.03f else 0f
+
+        var ascent = baseMetrics.ascent
+        var descent = baseMetrics.descent
+        if (supMetrics != null) ascent = max(ascent, -supBaseline + supMetrics.ascent)
+        if (subMetrics != null) descent = max(descent, subBaseline + subMetrics.descent)
+
+        // Scripts stay visually tucked: never inherit the base's full reach.
+        ascent = max(ascent, base * 0.68f)
+        descent = max(descent, base * 0.24f)
+
+        return ScriptLayout(
+            baseMetrics = baseMetrics,
+            supBaseline = supBaseline,
+            subBaseline = subBaseline,
+            metrics = MathMetrics(width, ascent, descent)
+        )
+    }
+
+    // =====================================================================
+    // Big operators
+    // =====================================================================
+
+    private class BigOpLayout(
+        val opSize: Float,
+        val opMetrics: MathMetrics,
+        val opOffset: Float,
+        val upperMetrics: MathMetrics?,
+        val lowerMetrics: MathMetrics?,
+        val upperBaseline: Float?,
+        val lowerBaseline: Float?,
+        val verticalLimits: Boolean,
+        val width: Float,
+        val metrics: MathMetrics
+    )
+
+    private fun bigOpLayout(node: MathNode.BigOp, base: Float, paint: Paint): BigOpLayout {
+        val symbol = node.symbol
+        val isIntegral = symbol.contains('∫')
+        val isWord = symbol.equals("lim", ignoreCase = true) ||
+            symbol.equals("max", ignoreCase = true) ||
+            symbol.equals("min", ignoreCase = true)
+
+        val opSize = when {
+            isIntegral -> base * 1.85f
+            isWord -> base
+            else -> base * 1.62f
+        }
+
+        val opMetrics = measureRun(symbol, opSize, paint, false, false)
+        val limitSize = base * if (isIntegral) SCRIPT_SCALE else LIMIT_SCALE
+        val upperMetrics = node.upper?.let { measureNode(it, limitSize, paint) }
+        val lowerMetrics = node.lower?.let { measureNode(it, limitSize, paint) }
+
+        if (isIntegral) {
+            // Limits ride to the right of the sign, classical notation style.
+            val limitWidth = max(upperMetrics?.width ?: 0f, lowerMetrics?.width ?: 0f)
+            val width = opMetrics.width + if (limitWidth > 0f) limitWidth + base * 0.05f else 0f
+            val upperBaseline = if (upperMetrics != null) -base * 0.62f else null
+            val lowerBaseline = if (lowerMetrics != null) base * 0.20f else null
+
+            var ascent = opMetrics.ascent
+            var descent = opMetrics.descent
+            if (upperMetrics != null && upperBaseline != null) {
+                ascent = max(ascent, -upperBaseline + upperMetrics.ascent)
+            }
+            if (lowerMetrics != null && lowerBaseline != null) {
+                descent = max(descent, lowerBaseline + lowerMetrics.descent)
+            }
+
+            return BigOpLayout(
+                opSize = opSize,
+                opMetrics = opMetrics,
+                opOffset = 0f,
+                upperMetrics = upperMetrics,
+                lowerMetrics = lowerMetrics,
+                upperBaseline = upperBaseline,
+                lowerBaseline = lowerBaseline,
+                verticalLimits = false,
+                width = width,
+                metrics = MathMetrics(width, ascent, descent)
+            )
+        }
+
+        // Limits stacked above and below, each centred on the operator.
+        val width = max(opMetrics.width, max(upperMetrics?.width ?: 0f, lowerMetrics?.width ?: 0f))
+        val upperBaseline = upperMetrics?.let { -opMetrics.ascent - base * 0.16f - it.descent }
+        val lowerBaseline = lowerMetrics?.let { opMetrics.descent + base * 0.12f + it.ascent }
+
+        var ascent = opMetrics.ascent
+        var descent = opMetrics.descent
+        if (upperMetrics != null && upperBaseline != null) {
+            ascent = max(ascent, -upperBaseline + upperMetrics.ascent)
+        }
+        if (lowerMetrics != null && lowerBaseline != null) {
+            descent = max(descent, lowerBaseline + lowerMetrics.descent)
+        }
+
+        return BigOpLayout(
+            opSize = opSize,
+            opMetrics = opMetrics,
+            opOffset = (width - opMetrics.width) / 2f,
+            upperMetrics = upperMetrics,
+            lowerMetrics = lowerMetrics,
+            upperBaseline = upperBaseline,
+            lowerBaseline = lowerBaseline,
+            verticalLimits = true,
+            width = width,
+            metrics = MathMetrics(width, max(ascent, base * 0.8f), max(descent, base * 0.3f))
+        )
+    }
+
+    // =====================================================================
+    // Delimited
+    // =====================================================================
+
+    private class DelimitedLayout(
+        val contentMetrics: MathMetrics,
+        val leftWidth: Float,
+        val rightWidth: Float,
+        val padding: Float,
+        val delimHeight: Float,
+        val centerY: Float,
+        val width: Float,
+        val metrics: MathMetrics
+    )
+
+    private fun delimitedLayout(
+        node: MathNode.Delimited,
+        base: Float,
+        paint: Paint
+    ): DelimitedLayout {
+        val contentMetrics = measureNode(node.content, base, paint)
+        val delimHeight = max(base * 1.2f, contentMetrics.height * 1.10f)
+        val leftWidth = delimiterWidth(node.left, delimHeight, base)
+        val rightWidth = delimiterWidth(node.right, delimHeight, base)
+        val padding = if (leftWidth > 0f || rightWidth > 0f) base * 0.06f else 0f
+
+        val width = leftWidth + padding + contentMetrics.width + padding + rightWidth
+        val centerY = (contentMetrics.descent - contentMetrics.ascent) / 2f
+
+        val delimTop = centerY - delimHeight / 2f
+        val delimBottom = centerY + delimHeight / 2f
+        val ascent = max(contentMetrics.ascent, -delimTop)
+        val descent = max(contentMetrics.descent, delimBottom)
+
+        return DelimitedLayout(
+            contentMetrics = contentMetrics,
+            leftWidth = leftWidth,
+            rightWidth = rightWidth,
+            padding = padding,
+            delimHeight = delimHeight,
+            centerY = centerY,
+            width = width,
+            metrics = MathMetrics(width, ascent, descent)
+        )
+    }
+
+    /** Width a scalable delimiter occupies at [height]. Zero for an empty pair. */
+    private fun delimiterWidth(delim: String, height: Float, base: Float): Float {
+        return when (delim) {
+            "", " " -> 0f
+            "(", ")" -> height * 0.30f
+            "[", "]" -> height * 0.26f
+            "|" -> max(height * 0.14f, base * 0.10f)
+            "{", "}" -> height * 0.32f
+            "〈", "〉", "<", ">" -> height * 0.30f
+            else -> height * 0.26f
+        }
+    }
+
+    private fun drawDelimiter(
+        canvas: Canvas,
+        delim: String,
+        x: Float,
+        centerY: Float,
+        height: Float,
+        base: Float,
+        paint: Paint,
+        jitter: Float,
+        rng: Random
+    ) {
+        if (delim.isEmpty() || delim == " ") return
+        val width = delimiterWidth(delim, height, base)
+        if (width <= 0f) return
+
+        val top = centerY - height / 2f
+        val bottom = centerY + height / 2f
+        val midY = centerY
+        val strokeWidth = max(1.5f, height * 0.030f)
+        val wob = (rng.nextFloat() - 0.5f) * 2.4f * jitter
+
+        beginStroke(paint, strokeWidth, 240)
+
+        val path = Path()
+        when (delim) {
+            "(" -> {
+                path.reset()
+                path.moveTo(x + width, top)
+                path.quadTo(x - width * 0.30f, midY + wob, x + width, bottom)
+                canvas.drawPath(path, paint)
+            }
+
+            ")" -> {
+                path.reset()
+                path.moveTo(x, top)
+                path.quadTo(x + width * 1.30f, midY + wob, x, bottom)
+                canvas.drawPath(path, paint)
+            }
+
+            "[" -> {
+                val spineX = x + width * 0.58f
+                path.reset()
+                path.moveTo(x + width, top)
+                path.lineTo(spineX, top + wob * 0.3f)
+                path.lineTo(spineX, bottom)
+                path.lineTo(x + width, bottom)
+                canvas.drawPath(path, paint)
+            }
+
+            "]" -> {
+                val spineX = x + width * 0.42f
+                path.reset()
+                path.moveTo(x, top)
+                path.lineTo(spineX, top + wob * 0.3f)
+                path.lineTo(spineX, bottom)
+                path.lineTo(x, bottom)
+                canvas.drawPath(path, paint)
+            }
+
+            "|" -> {
+                val lineX = x + width / 2f
+                path.reset()
+                path.moveTo(lineX, top)
+                path.lineTo(lineX + wob * 0.25f, bottom)
+                canvas.drawPath(path, paint)
+            }
+
+            "{" -> {
+                val spineX = x + width * 0.34f
+                path.reset()
+                path.moveTo(x + width, top)
+                path.quadTo(spineX, top + height * 0.10f, spineX, midY - height * 0.075f)
+                path.quadTo(spineX, midY + wob * 0.2f, x, midY)
+                path.quadTo(spineX, midY - wob * 0.2f, spineX, midY + height * 0.075f)
+                path.quadTo(spineX, bottom - height * 0.10f, x + width, bottom)
+                canvas.drawPath(path, paint)
+            }
+
+            "}" -> {
+                val spineX = x + width * 0.66f
+                path.reset()
+                path.moveTo(x, top)
+                path.quadTo(spineX, top + height * 0.10f, spineX, midY - height * 0.075f)
+                path.quadTo(spineX, midY + wob * 0.2f, x + width, midY)
+                path.quadTo(spineX, midY - wob * 0.2f, spineX, midY + height * 0.075f)
+                path.quadTo(spineX, bottom - height * 0.10f, x, bottom)
+                canvas.drawPath(path, paint)
+            }
+
+            else -> {
+                // Angle brackets and exotic pairs: two hand-drawn strokes.
+                val opener = delim == "<" || delim == "〈"
+                val apexX = if (opener) x else x + width
+                val backX = if (opener) x + width else x
+                path.reset()
+                path.moveTo(backX, top)
+                path.lineTo(apexX, midY + wob)
+                path.lineTo(backX, bottom)
+                canvas.drawPath(path, paint)
+            }
+        }
+
+        paint.alpha = 255
+    }
+
+    // =====================================================================
+    // Matrix
+    // =====================================================================
+
+    private class MatrixLayout(
+        val rowBaselines: FloatArray,
+        val cellX: List<FloatArray>,
+        val contentRight: Float,
+        val delimHeight: Float,
+        val centerY: Float,
+        val metrics: MathMetrics
+    )
+
+    private fun matrixLayout(node: MathNode.Matrix, base: Float, paint: Paint): MatrixLayout {
+        val rows = node.rows
+        if (rows.isEmpty() || rows.all { it.isEmpty() }) {
+            return MatrixLayout(
+                rowBaselines = FloatArray(0),
+                cellX = emptyList(),
+                contentRight = 0f,
+                delimHeight = base * 1.2f,
+                centerY = 0f,
+                metrics = MathMetrics(0f, 0f, 0f)
+            )
+        }
+
+        val cellSize = base * MATRIX_CELL_SCALE
+        val rowCount = rows.size
+        val colCount = rows.maxOf { it.size }
+
+        val cellMetrics = Array(rowCount) { r ->
+            Array(colCount) { c ->
+                val cell = rows[r].getOrNull(c)
+                if (cell == null) MathMetrics(0f, 0f, 0f) else measureNode(cell, cellSize, paint)
+            }
+        }
+
+        val colWidths = FloatArray(colCount)
+        for (c in 0 until colCount) {
+            var w = 0f
+            for (r in 0 until rowCount) w = max(w, cellMetrics[r][c].width)
+            colWidths[c] = w
+        }
+
+        val rowAscents = FloatArray(rowCount)
+        val rowDescents = FloatArray(rowCount)
+        for (r in 0 until rowCount) {
+            var asc = 0f
+            var desc = 0f
+            for (c in 0 until colCount) {
+                asc = max(asc, cellMetrics[r][c].ascent)
+                desc = max(desc, cellMetrics[r][c].descent)
+            }
+            rowAscents[r] = max(asc, cellSize * 0.62f)
+            rowDescents[r] = max(desc, cellSize * 0.20f)
+        }
+
+        val colGap = base * 0.55f
+        val rowGap = base * 0.28f
+
+        var contentWidth = 0f
+        for (c in 0 until colCount) {
+            contentWidth += colWidths[c]
+            if (c < colCount - 1) contentWidth += colGap
+        }
+
+        var contentHeight = 0f
+        for (r in 0 until rowCount) {
+            contentHeight += rowAscents[r] + rowDescents[r]
+            if (r < rowCount - 1) contentHeight += rowGap
+        }
+
+        // Vertically centre the whole block on the math axis.
+        val axisY = -base * 0.30f
+        val contentTop = axisY - contentHeight / 2f
+
+        val rowBaselines = FloatArray(rowCount)
+        var cursorY = contentTop
+        for (r in 0 until rowCount) {
+            val baseline = cursorY + rowAscents[r]
+            rowBaselines[r] = baseline
+            cursorY = baseline + rowDescents[r] + rowGap
+        }
+
+        val delimHeight = contentHeight + base * 0.34f
+        val leftWidth = delimiterWidth(node.leftDelim, delimHeight, base)
+        val rightWidth = delimiterWidth(node.rightDelim, delimHeight, base)
+        val padding = if (leftWidth > 0f || rightWidth > 0f) base * 0.10f else 0f
+
+        val contentLeft = leftWidth + padding
+        val cellX = ArrayList<FloatArray>(rowCount)
+        for (r in 0 until rowCount) {
+            val xs = FloatArray(colCount)
+            var cx = contentLeft
+            for (c in 0 until colCount) {
+                xs[c] = cx + (colWidths[c] - cellMetrics[r][c].width) / 2f
+                cx += colWidths[c] + colGap
+            }
+            cellX.add(xs)
+        }
+
+        val width = contentLeft + contentWidth + padding + rightWidth
+        val contentBottom = contentTop + contentHeight
+
+        val ascent = max(-contentTop, contentHeight * 0.5f)
+        val descent = max(contentBottom, contentHeight * 0.35f)
+
+        return MatrixLayout(
+            rowBaselines = rowBaselines,
+            cellX = cellX,
+            contentRight = width - rightWidth,
+            delimHeight = delimHeight,
+            centerY = (contentTop + contentBottom) / 2f,
+            metrics = MathMetrics(width, ascent, descent)
+        )
+    }
+
+    // =====================================================================
+    // Accents
+    // =====================================================================
+
+    private class AccentLayout(
+        val contentMetrics: MathMetrics,
+        val markY: Float,
+        val markHeight: Float,
+        val metrics: MathMetrics
+    )
+
+    private fun accentLayout(node: MathNode.Accent, base: Float, paint: Paint): AccentLayout {
+        val contentMetrics = measureNode(node.content, base, paint)
+        val gap = base * 0.10f
+        val markHeight = when (node.type) {
+            AccentType.VECTOR -> base * 0.34f
+            AccentType.DOT -> base * 0.20f
+            AccentType.OVERLINE -> base * 0.16f
+            else -> base * 0.26f
+        }
+        val contentTop = -contentMetrics.ascent
+        val markY = contentTop - gap - markHeight * 0.35f
+
+        val width = max(contentMetrics.width, base * 0.30f)
+        return AccentLayout(
+            contentMetrics = contentMetrics,
+            markY = markY,
+            markHeight = markHeight,
+            metrics = MathMetrics(
+                width,
+                contentMetrics.ascent + gap + markHeight,
+                max(contentMetrics.descent, base * 0.18f)
+            )
+        )
+    }
+
+    private fun drawAccentMark(
+        canvas: Canvas,
+        type: AccentType,
+        x: Float,
+        baselineY: Float,
+        layout: AccentLayout,
+        base: Float,
+        paint: Paint,
+        jitter: Float,
+        rng: Random
+    ) {
+        val width = layout.contentMetrics.width
+        if (width <= 0f) return
+        val left = x + (layout.metrics.width - width) / 2f
+        val right = left + width
+        val y = baselineY + layout.markY
+        val wob = (rng.nextFloat() - 0.5f) * 2f * jitter
+
+        beginStroke(paint, max(1.5f, base * 0.052f), 238)
+
+        val path = Path()
+        when (type) {
+            AccentType.VECTOR -> {
+                path.reset()
+                path.moveTo(left, y + wob * 0.3f)
+                path.lineTo(right, y)
+                canvas.drawPath(path, paint)
+
+                val barb = max(base * 0.16f, width * 0.16f)
+                path.reset()
+                path.moveTo(right - barb, y - barb * 0.72f)
+                path.lineTo(right, y)
+                path.lineTo(right - barb, y + barb * 0.72f)
+                canvas.drawPath(path, paint)
+            }
+
+            AccentType.OVERLINE -> {
+                val mid = (left + right) / 2f
+                path.reset()
+                path.moveTo(left, y + wob * 0.4f)
+                path.quadTo(mid, y - wob, right, y + wob * 0.2f)
+                canvas.drawPath(path, paint)
+            }
+
+            AccentType.HAT -> {
+                val mid = (left + right) / 2f
+                val peakY = y - layout.markHeight * 0.55f
+                path.reset()
+                path.moveTo(left, y)
+                path.lineTo(mid, peakY + wob * 0.4f)
+                path.lineTo(right, y)
+                canvas.drawPath(path, paint)
+            }
+
+            AccentType.DOT -> {
+                beginFill(paint, 240)
+                canvas.drawCircle(
+                    (left + right) / 2f,
+                    y - layout.markHeight * 0.20f,
+                    max(1.8f, base * 0.075f),
+                    paint
+                )
+            }
+
+            AccentType.TILDE -> {
+                val quarter = (right - left) / 4f
+                val amplitude = layout.markHeight * 0.45f
+                path.reset()
+                path.moveTo(left, y + amplitude * 0.55f)
+                path.cubicTo(
+                    left + quarter, y - amplitude + wob,
+                    left + quarter * 2f, y + amplitude - wob,
+                    left + quarter * 3f, y - amplitude * 0.75f
+                )
+                path.lineTo(right, y + amplitude * 0.10f)
+                canvas.drawPath(path, paint)
+            }
+        }
+
+        paint.alpha = 255
+    }
+
+    // =====================================================================
+    // Paint helpers
+    // =====================================================================
+
+    private fun beginStroke(paint: Paint, width: Float, alpha: Int) {
+        paint.style = Paint.Style.STROKE
+        paint.strokeCap = Paint.Cap.ROUND
+        paint.strokeJoin = Paint.Join.ROUND
+        paint.strokeWidth = width
+        paint.alpha = alpha
+        paint.shader = null
+        paint.pathEffect = null
+        paint.isFakeBoldText = false
+        paint.textSkewX = 0f
+    }
+
+    private fun beginFill(paint: Paint, alpha: Int) {
+        paint.style = Paint.Style.FILL
+        paint.alpha = alpha
+        paint.shader = null
+        paint.pathEffect = null
+    }
+
+    private class PaintState(
+        val textSize: Float,
+        val textSkewX: Float,
+        val textAlign: Paint.Align,
+        val style: Paint.Style,
+        val strokeWidth: Float,
+        val strokeCap: Paint.Cap,
+        val strokeJoin: Paint.Join,
+        val alpha: Int,
+        val fakeBold: Boolean,
+        val antialias: Boolean
+    )
+
+    private fun capture(paint: Paint): PaintState = PaintState(
+        textSize = paint.textSize,
+        textSkewX = paint.textSkewX,
+        textAlign = paint.textAlign,
+        style = paint.style,
+        strokeWidth = paint.strokeWidth,
+        strokeCap = paint.strokeCap,
+        strokeJoin = paint.strokeJoin,
+        alpha = paint.alpha,
+        fakeBold = paint.isFakeBoldText,
+        antialias = paint.isAntiAlias
+    )
+
+    private fun restore(paint: Paint, state: PaintState) {
+        paint.textSize = state.textSize
+        paint.textSkewX = state.textSkewX
+        paint.textAlign = state.textAlign
+        paint.style = state.style
+        paint.strokeWidth = state.strokeWidth
+        paint.strokeCap = state.strokeCap
+        paint.strokeJoin = state.strokeJoin
+        paint.alpha = state.alpha
+        paint.isFakeBoldText = state.fakeBold
+        paint.isAntiAlias = state.antialias
+    }
+}

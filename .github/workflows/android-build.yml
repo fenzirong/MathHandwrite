@@ -1,0 +1,95 @@
+name: Android CI
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build debug APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.10.2'
+
+      - name: Verify handwriting fonts
+        run: |
+          set -euo pipefail
+          FONT_DIR="app/src/main/assets/fonts"
+          mkdir -p "$FONT_DIR"
+
+          MASHANZHENG="$FONT_DIR/MaShanZheng-Regular.ttf"
+          CAVEAT="$FONT_DIR/Caveat-Regular.ttf"
+
+          # Try each candidate URL in order; stop at the first that yields bytes.
+          fetch_font() {
+            local dest="$1"; shift
+            if [ -s "$dest" ]; then
+              echo "$(basename "$dest") already present"
+              return 0
+            fi
+            for url in "$@"; do
+              echo "Trying $url"
+              if curl -fL --retry 2 --retry-delay 3 --connect-timeout 20 -o "$dest" "$url"; then
+                if [ -s "$dest" ]; then
+                  echo "Downloaded $(basename "$dest") from $url"
+                  return 0
+                fi
+              fi
+            done
+            echo "::error file=$dest::could not download $(basename "$dest")"
+            return 1
+          }
+
+          fetch_font "$MASHANZHENG" \
+            "https://github.com/google/fonts/raw/main/ofl/mashanzheng/MaShanZheng-Regular.ttf" \
+            "https://raw.githubusercontent.com/google/fonts/main/ofl/mashanzheng/MaShanZheng-Regular.ttf"
+
+          fetch_font "$CAVEAT" \
+            "https://github.com/google/fonts/raw/main/ofl/caveat/Caveat%5Bwght%5D.ttf" \
+            "https://raw.githubusercontent.com/google/fonts/main/ofl/caveat/Caveat%5Bwght%5D.ttf" \
+            "https://github.com/google/fonts/raw/main/ofl/caveat/static/Caveat-Regular.ttf"
+
+          ls -lh "$FONT_DIR"
+          for f in "$MASHANZHENG" "$CAVEAT"; do
+            if [ ! -s "$f" ]; then
+              echo "::error file=$f::font file is missing or empty"
+              exit 1
+            fi
+          done
+
+      - name: Run unit tests
+        run: gradle testDebugUnitTest --stacktrace
+
+      - name: Assemble debug APK
+        run: gradle assembleDebug --stacktrace
+
+      - name: Upload debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: MathHandwrite-debug-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 30

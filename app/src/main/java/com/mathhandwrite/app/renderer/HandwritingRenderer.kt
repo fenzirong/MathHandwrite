@@ -1,0 +1,618 @@
+package com.mathhandwrite.app.renderer
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.graphics.Path
+import com.mathhandwrite.app.model.DocumentBlock
+import com.mathhandwrite.app.model.InlineRun
+import com.mathhandwrite.app.model.MathNode
+import com.mathhandwrite.app.model.RenderConfig
+import com.mathhandwrite.app.model.RenderedPage
+import kotlin.math.max
+import kotlin.random.Random
+
+/**
+ * Orchestrates a full document render: text measurement, line breaking,
+ * pagination, paper painting and glyph drawing.
+ *
+ * Layout runs in two passes so a line never straddles a page boundary:
+ *  1. **Atomize + wrap** — every [InlineRun] becomes a sequence of indivisible
+ *     [Atom]s (one CJK glyph, one Latin word, or one whole inline equation),
+ *     then greedily packed into [Line]s that fit the content width.
+ *  2. **Paginate + draw** — lines are placed top-down; when a line would
+ *     overflow the bottom margin a fresh bitmap is allocated and the paper
+ *     background for the new page index is painted first.
+ *
+ * All randomness comes from a single `Random(config.seed)`, so re-rendering the
+ * same document with the same config reproduces identical page bitmaps.
+ */
+class HandwritingRenderer(private val context: Context) {
+
+    private val fontManager = FontManager(context)
+
+    /**
+     * Renders [blocks] into one or more ARGB_8888 pages.
+     *
+     * @return at least one page; each carries its own `pageIndex`, the shared
+     *         `totalPages`, and the rasterized [Bitmap].
+     */
+    fun render(blocks: List<DocumentBlock>, config: RenderConfig): List<RenderedPage> {
+        val pageWidth = config.pageWidthPx.coerceAtLeast(64)
+        val pageHeight = config.pageHeightPx.coerceAtLeast(64)
+        val margin = config.marginPx.coerceAtLeast(0)
+        val contentWidth = max(32f, (pageWidth - margin * 2).toFloat())
+
+        val textSizePx = resolveTextSizePx(config)
+        val lineHeightPx = max(textSizePx * 1.02f, textSizePx * config.lineSpacingMultiplier)
+
+        val rng = Random(config.seed)
+
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG)
+        paint.typeface = fontManager.getTypeface(config)
+        paint.textSize = textSizePx
+        paint.color = config.inkColor.argb
+        paint.style = Paint.Style.FILL
+        paint.strokeCap = Paint.Cap.ROUND
+        paint.strokeJoin = Paint.Join.ROUND
+
+        val lines = buildLines(blocks, paint, textSizePx, contentWidth, lineHeightPx)
+
+        val pageBottom = (pageHeight - margin).toFloat()
+        val bitmaps = ArrayList<Bitmap>()
+
+        var pageIndex = 0
+        var bitmap = Bitmap.createBitmap(pageWidth, pageHeight, Bitmap.Config.ARGB_8888)
+        var canvas = Canvas(bitmap)
+        PaperBackgroundDrawer.drawPaper(canvas, config, lineHeightPx, pageIndex, rng)
+        var cursorY = margin + lineHeightPx * 0.08f
+
+        fun newPage() {
+            bitmaps.add(bitmap)
+            pageIndex++
+            bitmap = Bitmap.createBitmap(pageWidth, pageHeight, Bitmap.Config.ARGB_8888)
+            canvas = Canvas(bitmap)
+            PaperBackgroundDrawer.drawPaper(canvas, config, lineHeightPx, pageIndex, rng)
+            cursorY = margin + lineHeightPx * 0.08f
+        }
+
+        for (line in lines) {
+            when (line.kind) {
+                LineKind.SPACER -> {
+                    val h = line.fixedHeight
+                    if (cursorY + h > pageBottom && cursorY > margin + 1f) newPage()
+                    cursorY += h
+                }
+
+                LineKind.RULE -> {
+                    val h = max(lineHeightPx * 0.85f, line.fixedHeight)
+                    if (cursorY + h > pageBottom) newPage()
+                    drawRule(
+                        canvas = canvas,
+                        left = margin + line.indent,
+                        right = (pageWidth - margin).toFloat(),
+                        y = cursorY + h / 2f,
+                        paint = paint,
+                        jitterIntensity = config.jitterIntensity,
+                        rng = rng
+                    )
+                    cursorY += h
+                }
+
+                LineKind.CONTENT -> {
+                    var baseline = cursorY + line.ascent
+                    if (baseline + line.descent > pageBottom) {
+                        newPage()
+                        baseline = cursorY + line.ascent
+                    }
+
+                    var drawX = if (line.centered) {
+                        margin + (contentWidth - line.width) / 2f
+                    } else {
+                        margin + line.indent
+                    }
+                    if (drawX < margin) drawX = margin.toFloat()
+
+                    for (atom in line.atoms) {
+                        drawAtom(canvas, atom, drawX, baseline, paint, config, rng)
+                        drawX += atom.width
+                    }
+
+                    val leading = max(
+                        lineHeightPx * 0.06f,
+                        lineHeightPx - (line.ascent + line.descent)
+                    )
+                    cursorY = baseline + line.descent + leading
+                }
+            }
+        }
+
+        bitmaps.add(bitmap)
+
+        val total = bitmaps.size
+        return bitmaps.mapIndexed { index, bmp ->
+            RenderedPage(
+                pageIndex = index,
+                totalPages = total,
+                width = bmp.width,
+                height = bmp.height,
+                bitmap = bmp
+            )
+        }
+    }
+
+    // =====================================================================
+    // Block -> line conversion
+    // =====================================================================
+
+    private fun buildLines(
+        blocks: List<DocumentBlock>,
+        paint: Paint,
+        bodySize: Float,
+        contentWidth: Float,
+        lineHeightPx: Float
+    ): List<Line> {
+        val out = ArrayList<Line>()
+
+        for (block in blocks) {
+            when (block) {
+                is DocumentBlock.Heading -> {
+                    val size = bodySize * headingScale(block.level)
+                    val atoms = buildAtoms(block.runs, size, true, paint, contentWidth)
+                    if (out.isNotEmpty()) out.add(Line.spacer(lineHeightPx * 0.22f))
+                    out.addAll(wrapAtoms(atoms, contentWidth, 0f, 0f))
+                    out.add(Line.spacer(lineHeightPx * 0.30f))
+                }
+
+                is DocumentBlock.Paragraph -> {
+                    val atoms = buildAtoms(block.runs, bodySize, false, paint, contentWidth)
+                    out.addAll(wrapAtoms(atoms, contentWidth, 0f, 0f))
+                }
+
+                is DocumentBlock.BulletItem -> {
+                    val prefixAtom = buildPrefixAtom(block.prefix, bodySize, paint)
+                    val body = buildAtoms(block.runs, bodySize, false, paint, contentWidth)
+                    val hangIndent = if (prefixAtom != null) {
+                        prefixAtom.width + bodySize * 0.18f
+                    } else {
+                        0f
+                    }
+                    val atoms = ArrayList<Atom>(body.size + 1)
+                    if (prefixAtom != null) atoms.add(prefixAtom)
+                    atoms.addAll(body)
+                    out.addAll(wrapAtoms(atoms, contentWidth, 0f, hangIndent))
+                }
+
+                is DocumentBlock.DisplayMath -> {
+                    out.add(Line.spacer(lineHeightPx * 0.18f))
+                    out.add(buildDisplayMathLine(block.node, bodySize * 1.22f, contentWidth, paint))
+                    out.add(Line.spacer(lineHeightPx * 0.24f))
+                }
+
+                DocumentBlock.HorizontalRule -> {
+                    out.add(Line.spacer(lineHeightPx * 0.16f))
+                    out.add(Line.rule(lineHeightPx * 0.7f))
+                    out.add(Line.spacer(lineHeightPx * 0.20f))
+                }
+
+                DocumentBlock.BlankLine -> out.add(Line.spacer(lineHeightPx))
+            }
+        }
+        return out
+    }
+
+    /** Renders an inline run list into indivisible atoms at [size]. */
+    private fun buildAtoms(
+        runs: List<InlineRun>,
+        size: Float,
+        forceBold: Boolean,
+        paint: Paint,
+        maxWidth: Float
+    ): List<Atom> {
+        val atoms = ArrayList<Atom>()
+
+        for (run in runs) {
+            when (run) {
+                is InlineRun.TextRun -> {
+                    val bold = forceBold || run.bold
+                    for (token in tokenize(run.text)) {
+                        if (token == NEWLINE) {
+                            atoms.add(Atom.forcedBreak(size))
+                            continue
+                        }
+                        atoms.addAll(textAtoms(token, size, bold, run.italic, paint, maxWidth))
+                    }
+                }
+
+                is InlineRun.InlineMath -> {
+                    val m = MathLayoutEngine.measure(run.node, size, paint)
+                    atoms.add(
+                        Atom(
+                            text = null,
+                            node = run.node,
+                            size = size,
+                            bold = forceBold,
+                            italic = false,
+                            width = m.width,
+                            ascent = max(m.ascent, size * 0.30f),
+                            descent = max(m.descent, size * 0.05f)
+                        )
+                    )
+                }
+            }
+        }
+        return atoms
+    }
+
+    private fun buildPrefixAtom(prefix: String, size: Float, paint: Paint): Atom? {
+        if (prefix.isEmpty()) return null
+        val m = measureToken(prefix, size, false, false, paint)
+        return Atom(
+            text = prefix,
+            node = null,
+            size = size,
+            bold = false,
+            italic = false,
+            width = m.width,
+            ascent = m.ascent,
+            descent = m.descent
+        )
+    }
+
+    private fun textAtoms(
+        token: String,
+        size: Float,
+        bold: Boolean,
+        italic: Boolean,
+        paint: Paint,
+        maxWidth: Float
+    ): List<Atom> {
+        val m = measureToken(token, size, bold, italic, paint)
+        if (m.width <= maxWidth || token.length <= 1) {
+            return listOf(Atom(token, null, size, bold, italic, m.width, m.ascent, m.descent))
+        }
+        // Over-long Latin token: fall back to per-character atoms so it can wrap.
+        val out = ArrayList<Atom>(token.length)
+        for (ch in token) {
+            val cm = measureToken(ch.toString(), size, bold, italic, paint)
+            out.add(Atom(ch.toString(), null, size, bold, italic, cm.width, cm.ascent, cm.descent))
+        }
+        return out
+    }
+
+    private class TokenMetrics(val width: Float, val ascent: Float, val descent: Float)
+
+    private fun measureToken(
+        token: String,
+        size: Float,
+        bold: Boolean,
+        italic: Boolean,
+        paint: Paint
+    ): TokenMetrics {
+        paint.textSize = size
+        paint.textSkewX = if (italic) -0.18f else 0f
+        paint.isFakeBoldText = bold
+        val fm = paint.fontMetrics
+        val width = paint.measureText(token)
+        paint.textSkewX = 0f
+        paint.isFakeBoldText = false
+
+        if (token.all { it.isWhitespace() }) {
+            return TokenMetrics(width, 0f, 0f)
+        }
+        return TokenMetrics(
+            width = width,
+            ascent = max(-fm.ascent, size * 0.60f),
+            descent = max(fm.descent, size * 0.18f)
+        )
+    }
+
+    /**
+     * Splits text into break-safe tokens: CJK glyphs and whitespace each stand
+     * alone, Latin runs stay glued into words, `\n` becomes a forced break.
+     */
+    private fun tokenize(text: String): List<String> {
+        if (text.isEmpty()) return emptyList()
+        val tokens = ArrayList<String>()
+        val word = StringBuilder()
+
+        fun flushWord() {
+            if (word.isNotEmpty()) {
+                tokens.add(word.toString())
+                word.setLength(0)
+            }
+        }
+
+        for (ch in text) {
+            when {
+                ch == '\n' -> {
+                    flushWord()
+                    tokens.add(NEWLINE)
+                }
+
+                ch.isWhitespace() -> {
+                    flushWord()
+                    tokens.add(ch.toString())
+                }
+
+                isCjk(ch) -> {
+                    flushWord()
+                    tokens.add(ch.toString())
+                }
+
+                else -> word.append(ch)
+            }
+        }
+        flushWord()
+        return tokens
+    }
+
+    private fun isCjk(ch: Char): Boolean {
+        val code = ch.code
+        return (code in 0x4E00..0x9FFF) ||   // CJK Unified Ideographs
+            (code in 0x3400..0x4DBF) ||      // Extension A
+            (code in 0xF900..0xFAFF) ||      // Compatibility Ideographs
+            (code in 0x3000..0x303F) ||      // CJK punctuation
+            (code in 0xFF00..0xFFEF) ||      // Full-width forms
+            (code in 0x3040..0x30FF)         // Kana, also glyph-per-glyph
+    }
+
+    // =====================================================================
+    // Wrapping
+    // =====================================================================
+
+    private fun wrapAtoms(
+        atoms: List<Atom>,
+        maxWidth: Float,
+        indentFirst: Float,
+        indentRest: Float
+    ): List<Line> {
+        val lines = ArrayList<Line>()
+        var current = ArrayList<Atom>()
+        var currentWidth = 0f
+        var indent = indentFirst
+        var avail = maxWidth - indentFirst
+
+        fun flush() {
+            while (current.isNotEmpty()) {
+                val last = current.last()
+                val t = last.text
+                if (t != null && t.isNotEmpty() && t.all { it.isWhitespace() }) {
+                    current.removeAt(current.size - 1)
+                } else {
+                    break
+                }
+            }
+            if (current.isNotEmpty()) {
+                var width = 0f
+                var ascent = 0f
+                var descent = 0f
+                for (atom in current) {
+                    width += atom.width
+                    ascent = max(ascent, atom.ascent)
+                    descent = max(descent, atom.descent)
+                }
+                lines.add(
+                    Line(
+                        kind = LineKind.CONTENT,
+                        atoms = ArrayList(current),
+                        width = width,
+                        ascent = max(ascent, 1f),
+                        descent = max(descent, 1f),
+                        indent = indent
+                    )
+                )
+            }
+            current = ArrayList()
+            currentWidth = 0f
+            indent = indentRest
+            avail = maxWidth - indentRest
+        }
+
+        for (atom in atoms) {
+            if (atom.isForcedBreak) {
+                flush()
+                continue
+            }
+            // Drop whitespace that would land at the start of a line.
+            if (current.isEmpty()) {
+                val t = atom.text
+                if (t != null && t.isNotEmpty() && t.all { it.isWhitespace() }) continue
+            }
+            if (current.isNotEmpty() && currentWidth + atom.width > avail) {
+                flush()
+            }
+            current.add(atom)
+            currentWidth += atom.width
+        }
+        flush()
+        return lines
+    }
+
+    // =====================================================================
+    // Display math
+    // =====================================================================
+
+    private fun buildDisplayMathLine(
+        node: MathNode,
+        preferredSize: Float,
+        contentWidth: Float,
+        paint: Paint
+    ): Line {
+        var size = preferredSize.coerceAtLeast(6f)
+        var metrics = MathLayoutEngine.measure(node, size, paint)
+
+        // Auto-shrink so long equations never clip past the content width.
+        if (metrics.width > contentWidth && metrics.width > 0f) {
+            val scale = (contentWidth / metrics.width) * 0.985f
+            size = (size * scale).coerceAtLeast(4f)
+            metrics = MathLayoutEngine.measure(node, size, paint)
+        }
+
+        val atom = Atom(
+            text = null,
+            node = node,
+            size = size,
+            bold = false,
+            italic = false,
+            width = metrics.width,
+            ascent = max(metrics.ascent, 1f),
+            descent = max(metrics.descent, 1f)
+        )
+        return Line(
+            kind = LineKind.CONTENT,
+            atoms = listOf(atom),
+            width = metrics.width,
+            ascent = atom.ascent,
+            descent = atom.descent,
+            indent = 0f,
+            centered = true
+        )
+    }
+
+    // =====================================================================
+    // Drawing primitives
+    // =====================================================================
+
+    private fun drawAtom(
+        canvas: Canvas,
+        atom: Atom,
+        x: Float,
+        baselineY: Float,
+        paint: Paint,
+        config: RenderConfig,
+        rng: Random
+    ) {
+        val node = atom.node ?: MathNode.Text(atom.text.orEmpty(), atom.italic, atom.bold)
+        MathLayoutEngine.draw(
+            canvas,
+            node,
+            x,
+            baselineY,
+            atom.size,
+            paint,
+            config.jitterIntensity,
+            rng
+        )
+    }
+
+    private fun drawRule(
+        canvas: Canvas,
+        left: Float,
+        right: Float,
+        y: Float,
+        paint: Paint,
+        jitterIntensity: Float,
+        rng: Random
+    ) {
+        val savedStyle = paint.style
+        val savedStrokeWidth = paint.strokeWidth
+        val savedCap = paint.strokeCap
+        val savedJoin = paint.strokeJoin
+        val savedAlpha = paint.alpha
+
+        paint.style = Paint.Style.STROKE
+        paint.strokeCap = Paint.Cap.ROUND
+        paint.strokeJoin = Paint.Join.ROUND
+        paint.strokeWidth = max(1.6f, paint.textSize * 0.042f)
+        paint.alpha = 205
+
+        val amplitude = paint.textSize * 0.05f * jitterIntensity.coerceIn(0f, 2f)
+        val segments = 10
+        val rulePath = Path()
+
+        var prevX = left
+        var prevY = y + (rng.nextFloat() - 0.5f) * amplitude
+        rulePath.moveTo(prevX, prevY)
+
+        for (i in 1..segments) {
+            val t = i / segments.toFloat()
+            val x = left + (right - left) * t
+            val dy = y + (rng.nextFloat() - 0.5f) * 2f * amplitude
+            val midX = (prevX + x) / 2f
+            val midY = (prevY + dy) / 2f
+            rulePath.quadTo(prevX, prevY, midX, midY)
+            prevX = x
+            prevY = dy
+        }
+        rulePath.lineTo(right, prevY)
+        canvas.drawPath(rulePath, paint)
+
+        paint.style = savedStyle
+        paint.strokeWidth = savedStrokeWidth
+        paint.strokeCap = savedCap
+        paint.strokeJoin = savedJoin
+        paint.alpha = savedAlpha
+    }
+
+    // =====================================================================
+    // Helpers
+    // =====================================================================
+
+    private fun resolveTextSizePx(config: RenderConfig): Float {
+        val density = context.resources.displayMetrics.scaledDensity
+        val safeDensity = if (density.isFinite() && density > 0f) density else 1f
+        return (config.fontSizeSp * safeDensity).coerceIn(6f, 320f)
+    }
+
+    private fun headingScale(level: Int): Float = when (level.coerceAtLeast(1)) {
+        1 -> 1.55f
+        2 -> 1.32f
+        3 -> 1.15f
+        else -> 1.05f
+    }
+
+    // =====================================================================
+    // Internal layout model
+    // =====================================================================
+
+    /** One indivisible piece of a line: a text token or a whole math node. */
+    private class Atom(
+        val text: String?,
+        val node: MathNode?,
+        val size: Float,
+        val bold: Boolean,
+        val italic: Boolean,
+        val width: Float,
+        val ascent: Float,
+        val descent: Float,
+        val isForcedBreak: Boolean = false
+    ) {
+        companion object {
+            fun forcedBreak(size: Float) = Atom(
+                text = null,
+                node = null,
+                size = size,
+                bold = false,
+                italic = false,
+                width = 0f,
+                ascent = 0f,
+                descent = 0f,
+                isForcedBreak = true
+            )
+        }
+    }
+
+    private enum class LineKind { CONTENT, RULE, SPACER }
+
+    private class Line(
+        val kind: LineKind,
+        val atoms: List<Atom> = emptyList(),
+        val width: Float = 0f,
+        val ascent: Float = 0f,
+        val descent: Float = 0f,
+        val indent: Float = 0f,
+        val centered: Boolean = false,
+        val fixedHeight: Float = 0f
+    ) {
+        companion object {
+            fun spacer(height: Float) = Line(LineKind.SPACER, fixedHeight = height)
+            fun rule(height: Float) = Line(LineKind.RULE, fixedHeight = height)
+        }
+    }
+
+    private companion object {
+        const val NEWLINE = "\n"
+    }
+}
