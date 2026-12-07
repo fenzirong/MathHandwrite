@@ -302,10 +302,17 @@ object MarkdownLatexParser {
                 if (body.isNotEmpty()) return firstChar.toString() to body
             }
         }
-        // （1） / (1)
+        // （1） 全角括号
         val fullWidth = Regex("^（\\s*(\\d{1,2})\\s*）\\s*(.+)$").find(trimmed)
         if (fullWidth != null) {
             return "（${fullWidth.groupValues[1]}）" to fullWidth.groupValues[2].trim()
+        }
+        // (1) 半角括号：以 "(" 开头，走不到下面那条「以数字开头」的有序正则，
+        // 必须单独匹配，否则半角括号列表会被当成普通段落。
+        val halfWidth = Regex("^\\(\\s*(\\d{1,2})\\s*\\)\\s*(.+)$").find(trimmed)
+        if (halfWidth != null) {
+            val body = halfWidth.groupValues[2].trim()
+            if (body.isNotEmpty()) return "${halfWidth.groupValues[1]}." to body
         }
         // 1. / 1) / 1、
         val ordered = Regex("^(\\d{1,2})([.)、])\\s*(.+)$").find(trimmed)
