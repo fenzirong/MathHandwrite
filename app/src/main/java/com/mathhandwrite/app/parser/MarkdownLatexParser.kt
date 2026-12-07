@@ -42,6 +42,12 @@ object MarkdownLatexParser {
                 continue
             }
 
+            // ---- 转义的独立公式 \$\$...\$\$（AI 常把 $$ 写成转义形式） ----
+            if (trimmed.startsWith("\\$\\$")) {
+                i += parseEscapedDollarDisplay(lines, i, blocks)
+                continue
+            }
+
             // ---- 独立公式 $$ ... $$ ----
             if (trimmed.startsWith("$$")) {
                 i += parseDollarDisplay(lines, i, blocks)
@@ -145,6 +151,51 @@ object MarkdownLatexParser {
         emitDisplay(body.toString(), out)
         return k - startLine
     }
+
+    /**
+     * 解析转义写法的 `\$\$ ... \$\$`（可跨行），返回消耗的行数。
+     *
+     * 分隔符在源码里是 4 个字符 `\$\$`，公式体需要从字面量还原成 LaTeX：
+     * `\$\$x^{2}\$\$` → `$x^{2}$` → `x^{2}`，与未转义写法得到同一个 AST。
+     */
+    private fun parseEscapedDollarDisplay(
+        lines: List<String>,
+        startLine: Int,
+        out: MutableList<DocumentBlock>
+    ): Int {
+        val first = lines[startLine].trim()
+        val afterOpen = first.substring(4) // 去掉开头的 \$\$
+
+        val closeIdx = afterOpen.indexOf("\\$\\$")
+        if (closeIdx >= 0) {
+            emitDisplay(resolveEscapedDollars(afterOpen.substring(0, closeIdx)), out)
+            val tail = afterOpen.substring(closeIdx + 4).trim()
+            if (tail.isNotEmpty()) {
+                out.add(DocumentBlock.Paragraph(parseInline(tail)))
+            }
+            return 1
+        }
+
+        val body = StringBuilder()
+        if (afterOpen.isNotBlank()) body.append(afterOpen)
+        var k = startLine + 1
+        while (k < lines.size) {
+            val t = lines[k]
+            val idx = t.indexOf("\\$\\$")
+            if (idx >= 0) {
+                body.append('\n').append(t.substring(0, idx))
+                k++
+                break
+            }
+            body.append('\n').append(t)
+            k++
+        }
+        emitDisplay(resolveEscapedDollars(body.toString()), out)
+        return k - startLine
+    }
+
+    /** 把转义定界符还原成真正的 `$`，其余 LaTeX 反斜杠原样保留。 */
+    private fun resolveEscapedDollars(text: String): String = text.replace("\\$", "$")
 
     /** 解析 `\[ ... \]`（可跨行），返回消耗的行数。 */
     private fun parseBracketDisplay(
@@ -260,14 +311,18 @@ object MarkdownLatexParser {
         val ordered = Regex("^(\\d{1,2})([.)、])\\s*(.+)$").find(trimmed)
         if (ordered != null) {
             val n = ordered.groupValues[1]
+            val sep = ordered.groupValues[2]
             val body = ordered.groupValues[3].trim()
-            if (body.isNotEmpty()) return "$n." to body
+            // 中文顿号原样保留；半角 ")" 与 "." 统一成 "."，贴合 KDoc 的 `1.` 显示约定。
+            val suffix = if (sep == "、") "、" else "."
+            if (body.isNotEmpty()) return "$n$suffix" to body
         }
         return null
     }
 
     /** 该行是否开启一个新块（段落合并时用于提前截断）。 */
     private fun isBlockStarter(trimmed: String): Boolean {
+        if (trimmed.startsWith("\\$\\$")) return true
         if (trimmed.startsWith("$$")) return true
         if (trimmed.startsWith("\\[")) return true
         if (isHorizontalRule(trimmed)) return true
@@ -290,10 +345,20 @@ object MarkdownLatexParser {
         while (i < text.length) {
             val c = text[i]
 
+            // ---- 转义定界符 \$ 等：不加修饰地按字面量收进纯文本 ----
+            // 公式体内部的反斜杠是 LaTeX 命令前缀，由 findInlineDollarClose 处理，
+            // 那里会原样保留，不受此分支影响。
+            if (c == '\\' && i + 1 < text.length && text[i + 1] == '$') {
+                plain.append('$')
+                i += 2
+                continue
+            }
+
             // ---- 行内公式 $ ... $ ----
             if (c == '$') {
                 if (i + 1 < text.length && text[i + 1] == '$') {
-                    plain.append("$$")
+                    // `$$` 是被拆开写进段落的，按定界符丢弃而不是塞回纯文本，
+                    // 否则显示公式的定界符会漏进渲染文本。
                     i += 2
                     continue
                 }
@@ -366,15 +431,16 @@ object MarkdownLatexParser {
     /**
      * `$` 之间若形如 `12`、`3.5`、`1,000`，且闭合 `$` 后紧跟数字、
      * 或开口 `$` 前是数字，则判定为货币而不是公式。
+     *
+     * 注意判定顺序：数字邻接条件必须放在「内容是否纯数字」之前。
+     * 形如 `$12 元，那本 $25 元` 的内容含中文，先查纯数字会永远短路成公式。
      */
     private fun looksLikeCurrency(text: String, open: Int, close: Int): Boolean {
         val inner = text.substring(open, close)
         if (inner.isEmpty()) return true
-        val numeric = inner.all { it.isDigit() || it == '.' || it == ',' || it == ' ' }
-        if (!numeric) return false
         if (close + 1 < text.length && text[close + 1].isDigit()) return true
         if (open > 0 && text[open - 1].isDigit()) return true
-        return false
+        return inner.all { it.isDigit() || it == '.' || it == ',' || it == ' ' }
     }
 
     // -----------------------------------------------------------------------
