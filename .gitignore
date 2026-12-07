@@ -35,3 +35,28 @@ obj/
 
 # Do not ignore bundled handwriting fonts
 !app/src/main/assets/fonts/*.ttf
+
+# ---------------------------------------------------------------------------
+# Signing material — MUST NEVER be committed.
+#
+# The release keystore is injected in CI via the RELEASE_KEYSTORE_BASE64
+# secret and exposed to Gradle through SIGNING_KEYSTORE_PATH. Local devs should
+# point SIGNING_KEYSTORE_PATH at a file *outside* the repo, or keep it here and
+# rely on these rules to keep it untracked.
+# ---------------------------------------------------------------------------
+*.jks
+*.keystore
+*.p12
+*.pfx
+*.bks
+release-keystore*
+debug-keystore*
+keystore.properties
+signing.properties
+secrets.properties
+!*.keystore.example
+
+# Generated release outputs / signature verification leftovers
+dist/
+*.idsig
+

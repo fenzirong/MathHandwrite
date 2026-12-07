@@ -1,0 +1,338 @@
+name: Release Signed APK
+
+# Builds a minified, signed release APK and publishes it as a GitHub Release.
+#
+# Triggers
+#   * push of a semver tag  -> releases that exact tag
+#   * manual dispatch       -> uses inputs.tag_name when provided, otherwise
+#                              auto-bumps the patch component of the newest
+#                              v*.*.* tag, creates and pushes that tag
+#
+# Signing
+#   Set the repository secrets below to sign with your own upload key:
+#     RELEASE_KEYSTORE_BASE64    base64 of the .jks/.keystore file
+#     RELEASE_KEYSTORE_PASSWORD  store password
+#     RELEASE_KEY_ALIAS          key alias
+#     RELEASE_KEY_PASSWORD       key password
+#   When RELEASE_KEYSTORE_BASE64 is absent (forks, first-time setup) the job
+#   generates a throwaway PKCS12 keystore so the release build still runs green.
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: 'Release tag (e.g. v1.2.0). Leave empty to auto-bump patch version from latest tag.'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build & publish signed release APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          # Full history + tags: needed for `git rev-list --count HEAD`,
+          # `git tag --list --sort=-v:refname`, and `--generate-notes`.
+          fetch-depth: 0
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.10.2'
+
+      # ---------------------------------------------------------------------
+      # Resolve (and if necessary create) the release tag, then derive the
+      # versionName / versionCode that get passed to Gradle.
+      # ---------------------------------------------------------------------
+      - name: Resolve & auto-create tag
+        id: version
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag_name }}
+          GIT_AUTHOR_NAME: github-actions[bot]
+          GIT_AUTHOR_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+          GIT_COMMITTER_NAME: github-actions[bot]
+          GIT_COMMITTER_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+        run: |
+          set -euo pipefail
+
+          preexisting=true
+
+          if [ "$EVENT_NAME" = "push" ]; then
+            TAG_NAME="$REF_NAME"
+            echo "Triggered by tag push: $TAG_NAME"
+          else
+            if [ -n "${INPUT_TAG:-}" ]; then
+              TAG_NAME="$INPUT_TAG"
+              echo "Using tag from workflow_dispatch input: $TAG_NAME"
+              if git rev-parse -q --verify "refs/tags/$TAG_NAME" >/dev/null; then
+                echo "Tag $TAG_NAME already exists — reusing it."
+              else
+                preexisting=false
+              fi
+            else
+              # Newest semver tag, defaulting to v1.0.0 when the repo has none.
+              LATEST_TAG="$(git tag --list 'v*.*.*' --sort=-v:refname | head -n 1 || true)"
+              if [ -z "$LATEST_TAG" ]; then
+                LATEST_TAG="v1.0.0"
+                echo "No v*.*.* tag found — starting from $LATEST_TAG"
+              else
+                echo "Latest tag: $LATEST_TAG"
+              fi
+
+              BASE="${LATEST_TAG#v}"
+              MAJOR="${BASE%%.*}"
+              REST="${BASE#*.}"
+              MINOR="${REST%%.*}"
+              PATCH="${REST#*.}"
+              PATCH="${PATCH%%[!0-9]*}"
+
+              MAJOR="${MAJOR:-1}"
+              MINOR="${MINOR:-0}"
+              PATCH="${PATCH:-0}"
+              PATCH=$((PATCH + 1))
+
+              TAG_NAME="v${MAJOR}.${MINOR}.${PATCH}"
+              echo "Auto-bumped tag: $TAG_NAME"
+              preexisting=false
+            fi
+          fi
+
+          # Derive versionName (tags are `vX.Y.Z`, Gradle wants `X.Y.Z`).
+          VERSION_NAME="${TAG_NAME#v}"
+
+          # Monotonically increasing versionCode: one per commit, offset by 1
+          # so it is always a positive integer even on a single-commit repo.
+          COMMIT_COUNT="$(git rev-list --count HEAD)"
+          VERSION_CODE=$((COMMIT_COUNT + 1))
+          if [ "$VERSION_CODE" -lt 1 ]; then
+            VERSION_CODE=1
+          fi
+
+          # Create + push the tag only when we invented it.
+          if [ "$preexisting" != "true" ]; then
+            git tag "$TAG_NAME"
+            git push origin "$TAG_NAME"
+            echo "Pushed new tag $TAG_NAME"
+          fi
+
+          echo "TAG_NAME=$TAG_NAME" >> "$GITHUB_ENV"
+          echo "VERSION_NAME=$VERSION_NAME" >> "$GITHUB_ENV"
+          echo "VERSION_CODE=$VERSION_CODE" >> "$GITHUB_ENV"
+
+          echo "tag=$TAG_NAME" >> "$GITHUB_OUTPUT"
+          echo "version_name=$VERSION_NAME" >> "$GITHUB_OUTPUT"
+          echo "version_code=$VERSION_CODE" >> "$GITHUB_OUTPUT"
+
+          {
+            echo "### Release metadata"
+            echo ""
+            echo "| field | value |"
+            echo "| --- | --- |"
+            echo "| tag | \`$TAG_NAME\` |"
+            echo "| versionName | \`$VERSION_NAME\` |"
+            echo "| versionCode | \`$VERSION_CODE\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # ---------------------------------------------------------------------
+      # Signing material. Real keystore when the secret exists, otherwise a
+      # throwaway PKCS12 so the job never fails on a fresh fork.
+      # ---------------------------------------------------------------------
+      - name: Decode release keystore
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          SECRET_STORE_PASSWORD: ${{ secrets.RELEASE_KEYSTORE_PASSWORD }}
+          SECRET_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          SECRET_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+
+          KEYSTORE_PATH="$RUNNER_TEMP/release.keystore"
+
+          if [ -n "${RELEASE_KEYSTORE_BASE64:-}" ]; then
+            echo "Decoding keystore from RELEASE_KEYSTORE_BASE64."
+            printf '%s' "$RELEASE_KEYSTORE_BASE64" \
+              | tr -d ' \t\r\n' \
+              | base64 --decode > "$KEYSTORE_PATH"
+
+            if [ ! -s "$KEYSTORE_PATH" ]; then
+              echo "::error::Decoded keystore is empty — check RELEASE_KEYSTORE_BASE64."
+              exit 1
+            fi
+
+            STORE_PASSWORD="${SECRET_STORE_PASSWORD:?RELEASE_KEYSTORE_PASSWORD secret is required}"
+            KEY_ALIAS="${SECRET_KEY_ALIAS:?RELEASE_KEY_ALIAS secret is required}"
+            KEY_PASSWORD="${SECRET_KEY_PASSWORD:-$STORE_PASSWORD}"
+            SIGNING_SOURCE="repository secret"
+          else
+            echo "::warning::RELEASE_KEYSTORE_BASE64 not set — generating an ephemeral keystore."
+            STORE_PASSWORD="mathhandwrite-ci-$RANDOM$RANDOM"
+            KEY_ALIAS="mathhandwrite"
+            KEY_PASSWORD="$STORE_PASSWORD"
+
+            keytool -genkeypair -v \
+              -keystore "$KEYSTORE_PATH" \
+              -storetype PKCS12 \
+              -alias "$KEY_ALIAS" \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -storepass "$STORE_PASSWORD" \
+              -keypass "$KEY_PASSWORD" \
+              -dname "CN=MathHandwrite CI, OU=Build, O=MathHandwrite, L=NA, ST=NA, C=NA"
+
+            SIGNING_SOURCE="ephemeral (not reproducible across runs)"
+          fi
+
+          {
+            echo "SIGNING_KEYSTORE_PATH=$KEYSTORE_PATH"
+            echo "SIGNING_KEYSTORE_PASSWORD=$STORE_PASSWORD"
+            echo "SIGNING_KEY_ALIAS=$KEY_ALIAS"
+            echo "SIGNING_KEY_PASSWORD=$KEY_PASSWORD"
+          } >> "$GITHUB_ENV"
+
+          ls -l "$KEYSTORE_PATH"
+          echo "Signing source: $SIGNING_SOURCE"
+          echo "- keystore: \`$SIGNING_SOURCE\`" >> "$GITHUB_STEP_SUMMARY"
+
+      # ---------------------------------------------------------------------
+      # Same font bootstrap as android-build.yml — the renderer hard-fails if
+      # the bundled handwriting fonts are missing.
+      # ---------------------------------------------------------------------
+      - name: Verify handwriting fonts
+        run: |
+          set -euo pipefail
+          FONT_DIR="app/src/main/assets/fonts"
+          mkdir -p "$FONT_DIR"
+
+          MASHANZHENG="$FONT_DIR/MaShanZheng-Regular.ttf"
+          CAVEAT="$FONT_DIR/Caveat-Regular.ttf"
+
+          # Try each candidate URL in order; stop at the first that yields bytes.
+          fetch_font() {
+            local dest="$1"; shift
+            if [ -s "$dest" ]; then
+              echo "$(basename "$dest") already present"
+              return 0
+            fi
+            for url in "$@"; do
+              echo "Trying $url"
+              if curl -fL --retry 2 --retry-delay 3 --connect-timeout 20 -o "$dest" "$url"; then
+                if [ -s "$dest" ]; then
+                  echo "Downloaded $(basename "$dest") from $url"
+                  return 0
+                fi
+              fi
+            done
+            echo "::error file=$dest::could not download $(basename "$dest")"
+            return 1
+          }
+
+          fetch_font "$MASHANZHENG" \
+            "https://github.com/google/fonts/raw/main/ofl/mashanzheng/MaShanZheng-Regular.ttf" \
+            "https://raw.githubusercontent.com/google/fonts/main/ofl/mashanzheng/MaShanZheng-Regular.ttf"
+
+          fetch_font "$CAVEAT" \
+            "https://github.com/google/fonts/raw/main/ofl/caveat/Caveat%5Bwght%5D.ttf" \
+            "https://raw.githubusercontent.com/google/fonts/main/ofl/caveat/Caveat%5Bwght%5D.ttf" \
+            "https://github.com/google/fonts/raw/main/ofl/caveat/static/Caveat-Regular.ttf"
+
+          ls -lh "$FONT_DIR"
+          for f in "$MASHANZHENG" "$CAVEAT"; do
+            if [ ! -s "$f" ]; then
+              echo "::error file=$f::font file is missing or empty"
+              exit 1
+            fi
+          done
+
+      - name: Run unit tests
+        run: gradle testDebugUnitTest --stacktrace
+
+      - name: Assemble signed release APK
+        run: |
+          set -euo pipefail
+          gradle assembleRelease \
+            -PversionName="$VERSION_NAME" \
+            -PversionCode="$VERSION_CODE" \
+            --stacktrace
+          ls -lh app/build/outputs/apk/release/
+
+      - name: Collect, rename & verify signature
+        run: |
+          set -euo pipefail
+
+          SRC="app/build/outputs/apk/release/app-release.apk"
+          if [ ! -f "$SRC" ]; then
+            echo "::error file=$SRC::release APK was not produced"
+            exit 1
+          fi
+
+          mkdir -p dist
+          DEST="dist/MathHandwrite-${TAG_NAME}-release.apk"
+          cp "$SRC" "$DEST"
+
+          # Prefer apksigner (v1..v3 aware); fall back to jarsigner.
+          APKSIGNER="$(find "${ANDROID_HOME:-$ANDROID_SDK_ROOT}/build-tools" \
+            -maxdepth 2 -type f -name apksigner 2>/dev/null \
+            | sort -V | tail -n 1 || true)"
+
+          if [ -n "${APKSIGNER:-}" ] && [ -x "$APKSIGNER" ]; then
+            echo "Verifying with $APKSIGNER"
+            "$APKSIGNER" verify --verbose --print-certs "$DEST"
+          else
+            echo "apksigner not found — falling back to jarsigner"
+            jarsigner -verify -verbose -certs "$DEST" > /dev/null
+            echo "jarsigner verification passed"
+          fi
+
+          sha256sum "$DEST" | tee dist/SHA256SUMS.txt
+          echo "- artifact: \`$(basename "$DEST")\` ($(du -h "$DEST" | cut -f1))" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload release APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MathHandwrite-${{ env.TAG_NAME }}-release-apk
+          path: |
+            dist/MathHandwrite-${{ env.TAG_NAME }}-release.apk
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          APK_PATH: dist/MathHandwrite-${{ env.TAG_NAME }}-release.apk
+        run: |
+          set -euo pipefail
+
+          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            echo "Release $TAG_NAME exists — uploading asset with --clobber."
+            gh release upload "$TAG_NAME" "$APK_PATH" dist/SHA256SUMS.txt --clobber
+          else
+            gh release create "$TAG_NAME" "$APK_PATH" dist/SHA256SUMS.txt \
+              --title "MathHandwrite ${TAG_NAME}" \
+              --generate-notes
+          fi
+
+          echo "Release URL: $(gh release view "$TAG_NAME" --json url -q .url)"

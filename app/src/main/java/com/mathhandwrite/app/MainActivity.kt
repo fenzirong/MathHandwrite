@@ -235,6 +235,17 @@ private fun MathHandwriteApp(
                                 it.copy(paperTextureEnabled = enabled)
                             }
                         },
+                        onPhotoFilterPresetChange = viewModel::selectPhotoFilterPreset,
+                        onAutoCropToggle = viewModel::setAutoCropToContent,
+                        onPerspectiveTiltChange = { tilt ->
+                            viewModel.updateRenderConfig { it.copy(perspectiveTilt = tilt) }
+                        },
+                        onShadowLightingChange = { lighting ->
+                            viewModel.updateRenderConfig { it.copy(shadowLighting = lighting) }
+                        },
+                        onCameraGrainChange = { grain ->
+                            viewModel.updateRenderConfig { it.copy(cameraGrain = grain) }
+                        },
                         onRegenerateClick = viewModel::renderNow
                     )
 

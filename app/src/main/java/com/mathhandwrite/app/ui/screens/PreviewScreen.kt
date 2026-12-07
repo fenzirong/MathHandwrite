@@ -36,6 +36,7 @@ import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.FileDownload
 import androidx.compose.material.icons.rounded.Landscape
+import androidx.compose.material.icons.rounded.PhotoCamera
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.TextFields
@@ -75,6 +76,7 @@ import androidx.compose.ui.unit.dp
 import com.mathhandwrite.app.model.HandwritingFont
 import com.mathhandwrite.app.model.InkColor
 import com.mathhandwrite.app.model.PaperStyle
+import com.mathhandwrite.app.model.PhotoFilterPreset
 import com.mathhandwrite.app.model.RenderConfig
 import com.mathhandwrite.app.model.RenderedPage
 import com.mathhandwrite.app.ui.MainUiState
@@ -100,6 +102,11 @@ fun PreviewScreen(
     onLineSpacingChange: (Float) -> Unit,
     onJitterChange: (Float) -> Unit,
     onTextureToggle: (Boolean) -> Unit,
+    onPhotoFilterPresetChange: (PhotoFilterPreset) -> Unit,
+    onAutoCropToggle: (Boolean) -> Unit,
+    onPerspectiveTiltChange: (Float) -> Unit,
+    onShadowLightingChange: (Float) -> Unit,
+    onCameraGrainChange: (Float) -> Unit,
     onRegenerateClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -217,7 +224,13 @@ fun PreviewScreen(
                         onLineSpacingChange = onLineSpacingChange,
                         onJitterChange = onJitterChange,
                         onTextureToggle = onTextureToggle,
-                        onRandomizeHandwriting = onRandomizeHandwriting
+                        onPhotoFilterPresetChange = onPhotoFilterPresetChange,
+                        onAutoCropToggle = onAutoCropToggle,
+                        onPerspectiveTiltChange = onPerspectiveTiltChange,
+                        onShadowLightingChange = onShadowLightingChange,
+                        onCameraGrainChange = onCameraGrainChange,
+                        onRandomizeHandwriting = onRandomizeHandwriting,
+                        onRegenerateClick = onRegenerateClick
                     )
                 }
 
@@ -434,12 +447,18 @@ private fun StylePanel(
     onLineSpacingChange: (Float) -> Unit,
     onJitterChange: (Float) -> Unit,
     onTextureToggle: (Boolean) -> Unit,
-    onRandomizeHandwriting: () -> Unit
+    onPhotoFilterPresetChange: (PhotoFilterPreset) -> Unit,
+    onAutoCropToggle: (Boolean) -> Unit,
+    onPerspectiveTiltChange: (Float) -> Unit,
+    onShadowLightingChange: (Float) -> Unit,
+    onCameraGrainChange: (Float) -> Unit,
+    onRandomizeHandwriting: () -> Unit,
+    onRegenerateClick: () -> Unit
 ) {
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .heightIn(max = 360.dp)
+            .heightIn(max = 420.dp)
             .verticalScroll(rememberScrollState())
             .padding(horizontal = 16.dp, vertical = 4.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
@@ -532,21 +551,24 @@ private fun StylePanel(
             valueLabel = "${config.fontSizeSp.roundToInt()} sp",
             value = config.fontSizeSp,
             valueRange = 16f..36f,
-            onValueChange = onFontSizeChange
+            onValueChange = onFontSizeChange,
+            onValueChangeFinished = onRegenerateClick
         )
         SliderRow(
             label = "行距",
             valueLabel = String.format("%.2f x", config.lineSpacingMultiplier),
             value = config.lineSpacingMultiplier,
             valueRange = 1.2f..2.2f,
-            onValueChange = onLineSpacingChange
+            onValueChange = onLineSpacingChange,
+            onValueChangeFinished = onRegenerateClick
         )
         SliderRow(
             label = "笔迹抖动",
             valueLabel = "${(config.jitterIntensity * 100).roundToInt()}%",
             value = config.jitterIntensity,
             valueRange = 0f..1f,
-            onValueChange = onJitterChange
+            onValueChange = onJitterChange,
+            onValueChangeFinished = onRegenerateClick
         )
 
         Row(
@@ -570,6 +592,18 @@ private fun StylePanel(
                 onCheckedChange = onTextureToggle
             )
         }
+
+        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+        PhotoRealismPanel(
+            config = config,
+            onPhotoFilterPresetChange = onPhotoFilterPresetChange,
+            onAutoCropToggle = onAutoCropToggle,
+            onPerspectiveTiltChange = onPerspectiveTiltChange,
+            onShadowLightingChange = onShadowLightingChange,
+            onCameraGrainChange = onCameraGrainChange,
+            onRegenerateClick = onRegenerateClick
+        )
 
         OutlinedButton(
             onClick = onRandomizeHandwriting,
@@ -602,13 +636,154 @@ private fun SectionLabel(text: String, modifier: Modifier = Modifier) {
     )
 }
 
+// ---------------------------------------------------------------------------
+// Real-photo filter + page cropping
+// ---------------------------------------------------------------------------
+
+/**
+ * "真实拍照滤镜与页面裁剪" group.
+ *
+ * Lives inside the style panel so a user can go from a clean electronic sheet
+ * to a convincing phone photo of that sheet in two taps: pick a preset chip,
+ * then nudge the three realism sliders. The sliders stay reachable even when
+ * [PhotoFilterPreset.NONE] is selected (via the "微调细节" expander) so the
+ * controls never feel like they vanished.
+ */
+@Composable
+private fun PhotoRealismPanel(
+    config: RenderConfig,
+    onPhotoFilterPresetChange: (PhotoFilterPreset) -> Unit,
+    onAutoCropToggle: (Boolean) -> Unit,
+    onPerspectiveTiltChange: (Float) -> Unit,
+    onShadowLightingChange: (Float) -> Unit,
+    onCameraGrainChange: (Float) -> Unit,
+    onRegenerateClick: () -> Unit
+) {
+    var manualExpand by remember { mutableStateOf(false) }
+    val isCleanSheet = config.photoFilterPreset == PhotoFilterPreset.NONE
+    val detailsVisible = !isCleanSheet || manualExpand
+
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Icon(
+                imageVector = Icons.Rounded.PhotoCamera,
+                contentDescription = null,
+                modifier = Modifier.size(16.dp),
+                tint = MaterialTheme.colorScheme.primary
+            )
+            Spacer(Modifier.width(6.dp))
+            SectionLabel(text = "真实拍照滤镜与页面裁剪", modifier = Modifier.weight(1f))
+            if (isCleanSheet) {
+                TextButton(onClick = { manualExpand = !manualExpand }) {
+                    Text(
+                        text = if (manualExpand) "收起细节" else "微调细节",
+                        style = MaterialTheme.typography.labelSmall
+                    )
+                }
+            }
+        }
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            PhotoFilterPreset.entries.forEach { preset ->
+                FilterChip(
+                    selected = preset == config.photoFilterPreset,
+                    onClick = { onPhotoFilterPresetChange(preset) },
+                    label = {
+                        Text(preset.displayName, style = MaterialTheme.typography.labelMedium)
+                    },
+                    shape = RoundedCornerShape(10.dp),
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = MaterialTheme.colorScheme.primary,
+                        selectedLabelColor = MaterialTheme.colorScheme.onPrimary
+                    )
+                )
+            }
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text(
+                    text = "自动裁剪空白底部",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                Text(
+                    text = "裁掉最后一段内容下方的空白，成片更像拍了一张纸",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            Switch(
+                checked = config.autoCropToContent,
+                onCheckedChange = onAutoCropToggle
+            )
+        }
+
+        AnimatedVisibility(visible = detailsVisible) {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                SliderRow(
+                    label = "透视倾斜角度",
+                    valueLabel = formatSignedPercent(config.perspectiveTilt),
+                    value = config.perspectiveTilt,
+                    valueRange = -1f..1f,
+                    onValueChange = onPerspectiveTiltChange,
+                    onValueChangeFinished = onRegenerateClick
+                )
+                SliderRow(
+                    label = "桌面光影强度",
+                    valueLabel = formatPercent(config.shadowLighting),
+                    value = config.shadowLighting,
+                    valueRange = 0f..1f,
+                    onValueChange = onShadowLightingChange,
+                    onValueChangeFinished = onRegenerateClick
+                )
+                SliderRow(
+                    label = "相机噪点与折痕",
+                    valueLabel = formatPercent(config.cameraGrain),
+                    value = config.cameraGrain,
+                    valueRange = 0f..1f,
+                    onValueChange = onCameraGrainChange,
+                    onValueChangeFinished = onRegenerateClick
+                )
+            }
+        }
+    }
+}
+
+/** `0.35f` → `+35%`, `-0.25f` → `-25%`, `0f` → `0%`. */
+private fun formatSignedPercent(value: Float): String {
+    val percent = (value * 100).roundToInt()
+    return when {
+        percent > 0 -> "+$percent%"
+        else -> "$percent%"
+    }
+}
+
+/** `0.55f` → `55%`. */
+private fun formatPercent(value: Float): String = "${(value * 100).roundToInt()}%"
+
 @Composable
 private fun SliderRow(
     label: String,
     valueLabel: String,
     value: Float,
     valueRange: ClosedFloatingPointRange<Float>,
-    onValueChange: (Float) -> Unit
+    onValueChange: (Float) -> Unit,
+    onValueChangeFinished: (() -> Unit)? = null
 ) {
     Column(modifier = Modifier.fillMaxWidth()) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -627,6 +802,7 @@ private fun SliderRow(
         Slider(
             value = value,
             onValueChange = onValueChange,
+            onValueChangeFinished = onValueChangeFinished,
             valueRange = valueRange,
             colors = SliderDefaults.colors(
                 thumbColor = MaterialTheme.colorScheme.primary,

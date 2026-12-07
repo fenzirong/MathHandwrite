@@ -5,12 +5,14 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.RectF
 import com.mathhandwrite.app.model.DocumentBlock
 import com.mathhandwrite.app.model.InlineRun
 import com.mathhandwrite.app.model.MathNode
 import com.mathhandwrite.app.model.RenderConfig
 import com.mathhandwrite.app.model.RenderedPage
 import kotlin.math.max
+import kotlin.math.sin
 import kotlin.random.Random
 
 /**
@@ -61,6 +63,8 @@ class HandwritingRenderer(private val context: Context) {
 
         val pageBottom = (pageHeight - margin).toFloat()
         val bitmaps = ArrayList<Bitmap>()
+        // Parallel list: lowest inked y per page, consumed by the photo pass.
+        val inkBottoms = ArrayList<Float>()
 
         var pageIndex = 0
         var bitmap = Bitmap.createBitmap(pageWidth, pageHeight, Bitmap.Config.ARGB_8888)
@@ -68,13 +72,39 @@ class HandwritingRenderer(private val context: Context) {
         PaperBackgroundDrawer.drawPaper(canvas, config, lineHeightPx, pageIndex, rng)
         var cursorY = margin + lineHeightPx * 0.08f
 
+        // Lowest y that actually carries ink on the current page. Handed to
+        // [PhotoRealismProcessor] so auto-crop can trim dead white space.
+        var maxDrawnY = 0f
+
+        // Manual-drift channels: a low-frequency sinusoid plus a slow random
+        // walk gives a wandering hand without ever drifting off the page.
+        var driftPhase = rng.nextFloat() * TWO_PI
+        var driftWalk = 0f
+        var marginWalk = 0f
+
         fun newPage() {
             bitmaps.add(bitmap)
+            inkBottoms.add(maxDrawnY)
             pageIndex++
             bitmap = Bitmap.createBitmap(pageWidth, pageHeight, Bitmap.Config.ARGB_8888)
             canvas = Canvas(bitmap)
             PaperBackgroundDrawer.drawPaper(canvas, config, lineHeightPx, pageIndex, rng)
             cursorY = margin + lineHeightPx * 0.08f
+            maxDrawnY = 0f
+            driftPhase = rng.nextFloat() * TWO_PI
+            driftWalk = 0f
+            marginWalk = 0f
+        }
+
+        // Advance the drift channels by one line. Amplitude stays under
+        // 1.75px so ascenders never collide with the line above.
+        fun advanceDrift() {
+            val intensity = config.jitterIntensity.coerceIn(0f, 2f)
+            driftPhase += 0.55f + rng.nextFloat() * 0.25f
+            driftWalk = (driftWalk * 0.72f + (rng.nextFloat() - 0.5f) * 1.4f)
+                .coerceIn(-2.5f * intensity, 2.5f * intensity)
+            marginWalk = (marginWalk * 0.66f + (rng.nextFloat() - 0.5f) * 2.2f)
+                .coerceIn(-4.0f * intensity, 4.0f * intensity)
         }
 
         for (line in lines) {
@@ -83,21 +113,25 @@ class HandwritingRenderer(private val context: Context) {
                     val h = line.fixedHeight
                     if (cursorY + h > pageBottom && cursorY > margin + 1f) newPage()
                     cursorY += h
+                    advanceDrift()
                 }
 
                 LineKind.RULE -> {
                     val h = max(lineHeightPx * 0.85f, line.fixedHeight)
                     if (cursorY + h > pageBottom) newPage()
+                    val ruleCenter = cursorY + h / 2f
                     drawRule(
                         canvas = canvas,
                         left = margin + line.indent,
                         right = (pageWidth - margin).toFloat(),
-                        y = cursorY + h / 2f,
+                        y = ruleCenter,
                         paint = paint,
                         jitterIntensity = config.jitterIntensity,
                         rng = rng
                     )
                     cursorY += h
+                    if (ruleCenter > maxDrawnY) maxDrawnY = ruleCenter
+                    advanceDrift()
                 }
 
                 LineKind.CONTENT -> {
@@ -107,10 +141,26 @@ class HandwritingRenderer(private val context: Context) {
                         baseline = cursorY + line.ascent
                     }
 
+                    // --- line-level baseline drift ---------------------------
+                    val intensity = config.jitterIntensity.coerceIn(0f, 2f)
+                    val wave = sin(driftPhase) * DRIFT_AMPLITUDE_PX * intensity
+                    val drift = (wave + driftWalk).coerceIn(
+                        -MAX_DRIFT_PX * intensity,
+                        MAX_DRIFT_PX * intensity
+                    )
+                    baseline += drift
+
                     var drawX = if (line.centered) {
                         margin + (contentWidth - line.width) / 2f
                     } else {
                         margin + line.indent
+                    }
+
+                    // --- left-margin breathing ------------------------------
+                    if (!line.centered) {
+                        val breathe = ((rng.nextFloat() - 0.5f) * 12f * intensity + marginWalk)
+                            .coerceIn(-MARGIN_BREATH_PX * intensity, MARGIN_BREATH_PX * intensity)
+                        drawX += breathe
                     }
                     if (drawX < margin) drawX = margin.toFloat()
 
@@ -119,25 +169,41 @@ class HandwritingRenderer(private val context: Context) {
                         drawX += atom.width
                     }
 
+                    // Ink extent: the baseline plus the descenders, plus a hair
+                    // for ink bleed and the jitter spill of a few glyphs.
+                    val atomBottom = baseline + line.descent + intensity * 3.2f
+                    if (atomBottom > maxDrawnY) maxDrawnY = atomBottom
+
                     val leading = max(
                         lineHeightPx * 0.06f,
                         lineHeightPx - (line.ascent + line.descent)
                     )
-                    cursorY = baseline + line.descent + leading
+                    // Keep the layout cursor on the ideal baseline; only the ink
+                    // moves. Otherwise one drifted line would push the whole
+                    // page down and cumulative drift would look wrong.
+                    cursorY += line.ascent + line.descent + leading
+                    advanceDrift()
                 }
             }
         }
 
         bitmaps.add(bitmap)
+        inkBottoms.add(maxDrawnY)
 
         val total = bitmaps.size
-        return bitmaps.mapIndexed { index, bmp ->
+        return bitmaps.mapIndexed { index, raw ->
+            // Photo-realism pass: crop to ink, lay the sheet on a desk, tilt it,
+            // relight it and dust it with sensor grain. Returns `raw` untouched
+            // when the config asks for none of that, and never recycles `raw`.
+            val finalBitmap = PhotoRealismProcessor.apply(
+                raw, inkBottoms.getOrElse(index) { raw.height.toFloat() }, config, rng
+            )
             RenderedPage(
                 pageIndex = index,
                 totalPages = total,
-                width = bmp.width,
-                height = bmp.height,
-                bitmap = bmp
+                width = finalBitmap.width,
+                height = finalBitmap.height,
+                bitmap = finalBitmap
             )
         }
     }
@@ -475,6 +541,16 @@ class HandwritingRenderer(private val context: Context) {
     // Drawing primitives
     // =====================================================================
 
+    /**
+     * Draws one atom at [x] on [baselineY] under a small ink-pressure
+     * modulation, so a page reads like gel pen / ballpoint / pencil instead of
+     * a flat 100%-opacity glyph dump.
+     *
+     * Pressure is applied with a *bounded* alpha layer rather than by setting
+     * `paint.alpha`, because [MathLayoutEngine.draw] owns the alpha channel for
+     * each individual glyph and stroke. A bounded layer multiplies on top of
+     * that, and stays cheap because it only covers the atom's own box.
+     */
     private fun drawAtom(
         canvas: Canvas,
         atom: Atom,
@@ -485,16 +561,31 @@ class HandwritingRenderer(private val context: Context) {
         rng: Random
     ) {
         val node = atom.node ?: MathNode.Text(atom.text.orEmpty(), atom.italic, atom.bold)
-        MathLayoutEngine.draw(
-            canvas,
-            node,
-            x,
-            baselineY,
-            atom.size,
-            paint,
-            config.jitterIntensity,
-            rng
+        val intensity = config.jitterIntensity.coerceIn(0f, 2f)
+
+        // A wander around a comfortable 232, clamped into the human band.
+        val pressure = 232f + (rng.nextFloat() - 0.5f) * 2f * PRESSURE_ALPHA_RANGE * intensity
+        val alpha = pressure.toInt().coerceIn(210, 255)
+
+        if (alpha >= 252 || atom.width <= 0f) {
+            // Full pressure: no layer, no cost.
+            MathLayoutEngine.draw(canvas, node, x, baselineY, atom.size, paint, intensity, rng)
+            return
+        }
+
+        val spill = atom.size * 0.35f + 6f
+        val bounds = RectF(
+            x - spill,
+            baselineY - atom.ascent - spill,
+            x + atom.width + spill,
+            baselineY + atom.descent + spill
         )
+        val layer = canvas.saveLayerAlpha(bounds, alpha)
+        try {
+            MathLayoutEngine.draw(canvas, node, x, baselineY, atom.size, paint, intensity, rng)
+        } finally {
+            canvas.restoreToCount(layer)
+        }
     }
 
     private fun drawRule(
@@ -614,5 +705,20 @@ class HandwritingRenderer(private val context: Context) {
 
     private companion object {
         const val NEWLINE = "\n"
+
+        /** Peak amplitude of the slow sinusoidal baseline wave, in px at jitter 1.0. */
+        const val DRIFT_AMPLITUDE_PX = 2.1f
+
+        /** Hard clamp on total baseline drift (wave + random walk), px at jitter 1.0. */
+        const val MAX_DRIFT_PX = 3.5f
+
+        /** Peak left-margin breathing offset, px at jitter 1.0. */
+        const val MARGIN_BREATH_PX = 6f
+
+        /** Half-range of the per-atom ink alpha swing, around 232. */
+        const val PRESSURE_ALPHA_RANGE = 12f
+
+        /** One full turn, used to advance the baseline drift phase. */
+        const val TWO_PI = 6.2831855f
     }
 }

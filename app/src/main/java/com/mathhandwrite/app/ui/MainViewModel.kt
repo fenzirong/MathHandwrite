@@ -11,6 +11,7 @@ import com.mathhandwrite.app.model.OcrConfig
 import com.mathhandwrite.app.model.OcrMode
 import com.mathhandwrite.app.model.OcrResult
 import com.mathhandwrite.app.model.PaperStyle
+import com.mathhandwrite.app.model.PhotoFilterPreset
 import com.mathhandwrite.app.model.RenderConfig
 import com.mathhandwrite.app.model.RenderedPage
 import com.mathhandwrite.app.ocr.OcrRepository
@@ -130,6 +131,37 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun randomizeHandwriting() {
         _uiState.update {
             it.copy(renderConfig = it.renderConfig.copy(seed = System.currentTimeMillis()))
+        }
+        renderNow()
+    }
+
+    /**
+     * Applies a camera-realistic photo filter preset together with the smart
+     * defaults that make that preset actually look like the real thing, then
+     * re-renders.
+     *
+     * Keeping the six photo knobs (preset + tilt + lighting + grain + crop)
+     * consistent inside one transaction is what makes the filter chips feel
+     * like a single "look" instead of four unrelated sliders.
+     */
+    fun selectPhotoFilterPreset(preset: PhotoFilterPreset) {
+        _uiState.update {
+            it.copy(
+                renderConfig = it.renderConfig.copy(
+                    photoFilterPreset = preset,
+                    perspectiveTilt = preset.defaultPerspectiveTilt,
+                    shadowLighting = preset.defaultShadowLighting,
+                    cameraGrain = preset.defaultCameraGrain
+                )
+            )
+        }
+        renderNow()
+    }
+
+    /** Toggles "auto crop the blank bottom" and re-renders immediately. */
+    fun setAutoCropToContent(enabled: Boolean) {
+        _uiState.update {
+            it.copy(renderConfig = it.renderConfig.copy(autoCropToContent = enabled))
         }
         renderNow()
     }
@@ -428,3 +460,46 @@ ${'$'}${'$'}
         """.trimIndent()
     }
 }
+
+
+// ---------------------------------------------------------------------------
+// Photo filter preset defaults
+// ---------------------------------------------------------------------------
+
+/**
+ * Camera-realism defaults applied in one tap by [MainViewModel.selectPhotoFilterPreset].
+ *
+ * The three knobs are tuned per preset so a chip tap produces a ready-to-use
+ * look instead of dropping the user into three untouched sliders:
+ *
+ * - [PhotoFilterPreset.NONE] - clean electronic sheet: no tilt, no lighting, no grain.
+ * - [PhotoFilterPreset.DESK_PHOTO] - shot from above on a desk: slight tilt,
+ *   strong side shadow, noticeable sensor grain.
+ * - [PhotoFilterPreset.NATURAL_DAYLIGHT] - handheld near a window: opposite
+ *   tilt, softer light, mild grain.
+ * - [PhotoFilterPreset.SCAN_ENHANCED] - flatbed-style scan: perfectly straight,
+ *   minimal lighting, near-zero grain.
+ */
+private val PhotoFilterPreset.defaultPerspectiveTilt: Float
+    get() = when (this) {
+        PhotoFilterPreset.NONE -> 0f
+        PhotoFilterPreset.DESK_PHOTO -> 0.35f
+        PhotoFilterPreset.NATURAL_DAYLIGHT -> -0.25f
+        PhotoFilterPreset.SCAN_ENHANCED -> 0f
+    }
+
+private val PhotoFilterPreset.defaultShadowLighting: Float
+    get() = when (this) {
+        PhotoFilterPreset.NONE -> 0f
+        PhotoFilterPreset.DESK_PHOTO -> 0.55f
+        PhotoFilterPreset.NATURAL_DAYLIGHT -> 0.40f
+        PhotoFilterPreset.SCAN_ENHANCED -> 0.20f
+    }
+
+private val PhotoFilterPreset.defaultCameraGrain: Float
+    get() = when (this) {
+        PhotoFilterPreset.NONE -> 0f
+        PhotoFilterPreset.DESK_PHOTO -> 0.35f
+        PhotoFilterPreset.NATURAL_DAYLIGHT -> 0.25f
+        PhotoFilterPreset.SCAN_ENHANCED -> 0.10f
+    }

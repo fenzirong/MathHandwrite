@@ -1,6 +1,6 @@
 # MathHandwrite · 数学手写稿生成器
 
-把 **AI 生成的数学解答**（Markdown + LaTeX）一键排版成**以假乱真的手写作业照片**，支持拍照/相册识别题目、多种纸张与笔迹风格、批量导出到相册或直接分享。
+把 **AI 生成的数学解答**（Markdown + LaTeX）一键排版成**以假乱真的手写作业照片**，支持拍照/相册识别题目、多种纸张与笔迹风格、**真实拍照滤镜（透视倾斜 / 桌面光影 / 相机噪点）**、自动裁白，批量导出到相册或直接分享。
 
 > 适用场景：把 DeepSeek / ChatGPT / Gemini 的解题过程变成"自己手写"的作业；整理错题本；给讲义做手写风格插图。
 
@@ -27,6 +27,23 @@
   - **纸张纹理**开关与「随机笔迹抖动」按钮（换 seed，每次都是不同的手写感）
 - 底部固定操作：**保存到相册**（全部页面）与 **分享图片**
 
+### 真实拍照滤镜与页面裁剪（Tab 2 → 风格面板）
+
+电子稿"太干净"是最大的破绽。这里把渲染好的页面继续处理成**手机拍下来的照片**：
+
+| 预设 | 效果 | 默认倾斜 | 桌面光影 | 相机噪点 |
+| --- | --- | --- | --- | --- |
+| 纯净电子稿 | 不做任何拍照化处理 | 0% | 0% | 0% |
+| 课桌实拍 | 俯拍桌面，轻微歪斜 + 强侧光 + 明显传感器噪点 | +35% | 55% | 35% |
+| 自然光实拍 | 靠窗手持，反向轻微倾斜 + 柔和光 + 轻噪点 | −25% | 40% | 25% |
+| 扫描增强 | 平板扫描仪质感，完全摆正 + 极弱光影 + 近乎无噪点 | 0% | 20% | 10% |
+
+- **透视倾斜角度**（−100% … +100%）：模拟相机没有完全摆正时纸面产生的梯形畸变，正负号控制倾斜方向
+- **桌面光影强度**（0–100%）：叠加桌面侧向明暗渐变与纸张投影，让画面有"厚度"
+- **相机噪点与折痕**（0–100%）：ISO 噪点 + 折痕高光，压掉矢量渲染的塑料感
+- **自动裁剪空白底部**：仅保留到最后一个有内容的段落，成片更像"拍了一张纸"而不是"导出了一张长图"
+- 选择「纯净电子稿」时滑块默认收起，点「微调细节」仍可单独调参；任意滑块松手即自动重新渲染
+
 ### 识别设置（Tab 3）
 
 - `OFFLINE_MLKIT`：完全离线、免费、速度快，适合印刷体
@@ -49,8 +66,8 @@ app/src/main/java/com/mathhandwrite/app/
 ├── MainActivity.kt              # 单 Activity，3 Tab Scaffold + Snackbar，处理 ACTION_SEND
 ├── model/
 │   ├── MathNode.kt              # 数学表达式 AST（Row/Text/Fraction/Sqrt/Script/BigOp/Matrix/Accent…）
-│   └── Models.kt                # PaperStyle / InkColor / HandwritingFont / RenderConfig /
-│                                # InlineRun / DocumentBlock / OcrConfig / RenderedPage
+│   └── Models.kt                # PaperStyle / InkColor / HandwritingFont / PhotoFilterPreset /
+│                                # RenderConfig / InlineRun / DocumentBlock / OcrConfig / RenderedPage
 ├── parser/                      # Markdown + LaTeX → List<DocumentBlock>
 ├── renderer/                    # 排版引擎：字体加载、抖动笔迹、纸张纹理、导出与分享
 ├── ocr/                         # 离线 ML Kit + OpenAI 兼容视觉 API 双引擎
@@ -59,7 +76,7 @@ app/src/main/java/com/mathhandwrite/app/
     ├── MainViewModel.kt         # 单一 MainUiState StateFlow + 解析/渲染/识别/导出动作
     └── screens/
         ├── ConvertScreen.kt     # Tab 1 输入与识别
-        ├── PreviewScreen.kt     # Tab 2 预览与导出
+        ├── PreviewScreen.kt     # Tab 2 预览与导出（含真实拍照滤镜面板）
         └── SettingsScreen.kt    # Tab 3 识别设置
 ```
 
@@ -71,25 +88,101 @@ app/src/main/java/com/mathhandwrite/app/
 
 ---
 
-## 下载 APK（GitHub Actions）
+## 下载 APK
 
-本仓库配置了 `.github/workflows/android-build.yml`，push 到 `main`/`master`、发起 PR，或在 Actions 页面手动 **Run workflow** 都会自动构建。
+仓库有两条互相独立的流水线：
 
-1. 打开仓库的 **Actions** 标签页
-2. 左侧选择 **Android CI**，点进最近一次成功的运行
-3. 页面底部 **Artifacts** 区域下载 **`MathHandwrite-debug-apk`**
-4. 解压得到 `app-debug.apk`，传到手机安装（需允许"安装未知来源应用"）
+| 工作流 | 文件 | 触发 | 产物 |
+| --- | --- | --- | --- |
+| **Android CI** | `.github/workflows/android-build.yml` | push 到 `main`/`master`、PR、手动 | `MathHandwrite-debug-apk`（debug，未混淆） |
+| **Release Signed APK** | `.github/workflows/release.yml` | 推送 `v*.*.*` tag、手动 dispatch | GitHub Release 附件 + `MathHandwrite-<tag>-release-apk` |
 
-工作流会先检查 `app/src/main/assets/fonts/` 下的 `MaShanZheng-Regular.ttf` 与 `Caveat-Regular.ttf`，缺失时自动从 Google Fonts 仓库下载，然后执行 `gradle testDebugUnitTest` 与 `gradle assembleDebug`。
+### 方式一：从 GitHub Releases 下载签名版 APK（推荐）
+
+1. 打开仓库右侧 **Releases**（或直接访问 `https://github.com/<owner>/<repo>/releases`）
+2. 选择最新的 `vX.Y.Z` 版本
+3. 在 **Assets** 里下载 `MathHandwrite-vX.Y.Z-release.apk`
+4. 传到手机安装（首次需允许"安装未知来源应用"）
+
+Release 版是 **R8 混淆 + 资源压缩 + 正式签名** 的产物，体积更小、启动更快，安装后不会被 Play Protect 标记为调试包。每个 Release 同时附带 `SHA256SUMS.txt`，可用 `sha256sum -c` 校验完整性；流水线内部还会用 `apksigner verify`（缺失时回退 `jarsigner -verify`）确认签名链。
+
+### 方式二：在 Actions 里手动触发一次自动发版
+
+1. 进入 **Actions** → 左侧选 **Release Signed APK** → 右上 **Run workflow**
+2. `tag_name` 留空 → 自动取最新的 `v*.*.*` tag，把补丁号 +1（例如最新是 `v1.1.0`，则生成 `v1.1.1` 并自动 `git tag` + `git push`），随后构建、发布
+3. 想指定版本号 → 在 `tag_name` 填 `v1.2.0`
+4. 跑完到 **Releases** 页面即可看到新版本
+
+一次运行的关键步骤：
+
+```
+Checkout (fetch-depth: 0)
+  → JDK 17 / Gradle 8.10.2
+  → Resolve & auto-create tag      # 推导 TAG_NAME / VERSION_NAME / VERSION_CODE
+  → Decode release keystore        # 有 secret 就解码，没有就生成临时 PKCS12
+  → Verify handwriting fonts       # 缺失则从 Google Fonts 下载
+  → gradle testDebugUnitTest
+  → gradle assembleRelease -PversionName=… -PversionCode=…
+  → apksigner / jarsigner 验证签名 + 生成 SHA256SUMS.txt
+  → actions/upload-artifact@v4
+  → gh release create / gh release upload --clobber
+```
+
+`VERSION_NAME` 直接取自 tag（去掉前缀 `v`），`VERSION_CODE` 取 `git rev-list --count HEAD + 1`，因此**每次发版的 versionCode 严格递增**，可以直接覆盖安装升级。
+
+### 配置自己的签名密钥（可选，强烈建议）
+
+未配置密钥时流水线会生成**临时 keystore**，构建照样成功，但每次签名指纹都不同 —— 这样产出的 APK 之间无法互相覆盖升级。要长期发版请配置 4 个仓库 secret（**Settings → Secrets and variables → Actions**）：
+
+| Secret | 内容 |
+| --- | --- |
+| `RELEASE_KEYSTORE_BASE64` | keystore 文件的 base64，见下方命令 |
+| `RELEASE_KEYSTORE_PASSWORD` | store password |
+| `RELEASE_KEY_ALIAS` | key alias |
+| `RELEASE_KEY_PASSWORD` | key password |
+
+生成本地 keystore 并转 base64：
+
+```bash
+keytool -genkeypair -v \
+  -keystore release-keystore.jks \
+  -storetype JKS \
+  -alias mathhandwrite \
+  -keyalg RSA -keysize 2048 -validity 10000
+
+# macOS
+base64 -i release-keystore.jks | tr -d '\n' | pbcopy
+# Linux
+base64 -w 0 release-keystore.jks
+# Windows (PowerShell)
+[Convert]::ToBase64String([IO.File]::ReadAllBytes("release-keystore.jks")) | Set-Clipboard
+```
+
+> ⚠️ `*.jks` / `*.keystore` / `release-keystore*` / `keystore.properties` / `*.p12` / `*.pfx` 已在 `.gitignore` 中屏蔽，**签名密钥不会被误提交**。请另外离线备份 keystore：一旦丢失，已发布的包将无法再升级。
 
 ### 本地构建
 
 ```bash
 # 需要 JDK 17 + Android SDK 35
 gradle testDebugUnitTest
+
+# debug
 gradle assembleDebug
 # 产物：app/build/outputs/apk/debug/app-debug.apk
+
+# release（默认 versionName=1.1.0 / versionCode=2，未配置 keystore 时用 debug 签名）
+gradle assembleRelease
+# 产物：app/build/outputs/apk/release/app-release.apk
+
+# release（自定义版本号，走环境变量里的正式签名）
+export SIGNING_KEYSTORE_PATH=/absolute/path/release-keystore.jks
+export SIGNING_KEYSTORE_PASSWORD=******
+export SIGNING_KEY_ALIAS=mathhandwrite
+export SIGNING_KEY_PASSWORD=******
+gradle assembleRelease -PversionName=1.2.0 -PversionCode=42
 ```
+
+`app/build.gradle.kts` 中的版本号全部来自 Gradle 属性，缺省时回落到 `versionName = "1.1.0"` / `versionCode = 2`，所以干净的 fork 直接 `gradle assembleRelease` 也能出包（便于验证 R8 规则），适合 CI 之外的冒烟测试。
 
 ---
 

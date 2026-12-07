@@ -42,6 +42,14 @@ enum class HandwritingFont(val displayName: String, val assetFileName: String?) 
     CUSTOM("自定义字体", null)
 }
 
+/** Camera photo realism filter presets applied on top of rendered pages. */
+enum class PhotoFilterPreset(val displayName: String) {
+    NONE("纯净电子稿"),
+    DESK_PHOTO("课桌实拍"),
+    NATURAL_DAYLIGHT("自然光实拍"),
+    SCAN_ENHANCED("扫描增强")
+}
+
 // ---------------------------------------------------------------------------
 // Render configuration
 // ---------------------------------------------------------------------------
@@ -61,6 +69,11 @@ data class RenderConfig(
     val lineSpacingMultiplier: Float = 1.65f,
     val jitterIntensity: Float = 0.55f,
     val paperTextureEnabled: Boolean = true,
+    val photoFilterPreset: PhotoFilterPreset = PhotoFilterPreset.NONE,
+    val perspectiveTilt: Float = 0f,
+    val shadowLighting: Float = 0.45f,
+    val cameraGrain: Float = 0.30f,
+    val autoCropToContent: Boolean = false,
     val pageWidthPx: Int = 1240,
     val pageHeightPx: Int = 1754,
     val marginPx: Int = 96,
