@@ -40,45 +40,88 @@ jobs:
           FONT_DIR="app/src/main/assets/fonts"
           mkdir -p "$FONT_DIR"
 
-          MASHANZHENG="$FONT_DIR/MaShanZheng-Regular.ttf"
+          # v1.2.0 ships three authentic Chinese pen-handwriting families plus
+          # Caveat for Latin text. All four .ttf files are committed directly
+          # under app/src/main/assets/fonts/, so the presence check below hits
+          # on the first file and CI never needs the network. The download
+          # fallbacks only matter for a sparse checkout or a cleaned workdir.
+          YOZAI="$FONT_DIR/Yozai-Regular.ttf"
+          XIAOLAI="$FONT_DIR/XiaolaiSC-Regular.ttf"
+          JASON="$FONT_DIR/JasonHandwriting-Regular.ttf"
           CAVEAT="$FONT_DIR/Caveat-Regular.ttf"
+
+          FONTS=("$YOZAI" "$XIAOLAI" "$JASON" "$CAVEAT")
+
+          # A real SFNT font starts with a binary tag (00010000 / 'true' /
+          # 'OTTO' / 'wOFF'), never with '<' (HTML error page) or '{' (JSON
+          # error body) — reject a 200-status dud before it lands in assets.
+          looks_like_font() {
+            local f="$1"
+            [ -s "$f" ] || return 1
+            local magic
+            magic="$(head -c 1 "$f" | od -An -c | tr -d ' \n')"
+            [ "$magic" != "<" ] && [ "$magic" != "{" ]
+          }
 
           # Try each candidate URL in order; stop at the first that yields bytes.
           fetch_font() {
             local dest="$1"; shift
             if [ -s "$dest" ]; then
-              echo "$(basename "$dest") already present"
+              echo "$(basename "$dest") already present ($(wc -c < "$dest") bytes)"
               return 0
             fi
             for url in "$@"; do
               echo "Trying $url"
-              if curl -fL --retry 2 --retry-delay 3 --connect-timeout 20 -o "$dest" "$url"; then
-                if [ -s "$dest" ]; then
-                  echo "Downloaded $(basename "$dest") from $url"
-                  return 0
-                fi
+              if curl -fL --retry 2 --retry-delay 3 --connect-timeout 20 \
+                   -o "$dest.part" "$url" && looks_like_font "$dest.part"; then
+                mv "$dest.part" "$dest"
+                echo "Downloaded $(basename "$dest") from $url"
+                return 0
               fi
+              rm -f "$dest.part"
             done
             echo "::error file=$dest::could not download $(basename "$dest")"
             return 1
           }
 
-          fetch_font "$MASHANZHENG" \
-            "https://github.com/google/fonts/raw/main/ofl/mashanzheng/MaShanZheng-Regular.ttf" \
-            "https://raw.githubusercontent.com/google/fonts/main/ofl/mashanzheng/MaShanZheng-Regular.ttf"
+          # 悠哉手写体 — lxgw/yozai-font ships an asset named exactly like ours.
+          fetch_font "$YOZAI" \
+            "https://github.com/lxgw/yozai-font/releases/latest/download/Yozai-Regular.ttf" \
+            "https://cdn.jsdelivr.net/gh/lxgw/yozai-font@master/fonts/Yozai-Regular.ttf"
 
+          # 小赖硬笔手写 — lxgw/kose-font; newer tags publish Xiaolai-Regular.ttf
+          # (proportional SC), older trees keep the XiaolaiSC-Regular name.
+          fetch_font "$XIAOLAI" \
+            "https://github.com/lxgw/kose-font/releases/latest/download/Xiaolai-Regular.ttf" \
+            "https://raw.githubusercontent.com/lxgw/kose-font/master/XiaolaiSC-Regular.ttf" \
+            "https://cdn.jsdelivr.net/gh/lxgw/kose-font@master/XiaolaiSC-Regular.ttf"
+
+          # 清松中性笔手写 — JasonHandwriting5 is the pen-stroke variant.
+          fetch_font "$JASON" \
+            "https://raw.githubusercontent.com/jasonhandwriting/JasonHandwriting/master/JasonHandwriting5.ttf" \
+            "https://cdn.jsdelivr.net/gh/jasonhandwriting/JasonHandwriting@master/JasonHandwriting5.ttf"
+
+          # Caveat is variable upstream; the static cut is the fallback.
           fetch_font "$CAVEAT" \
             "https://github.com/google/fonts/raw/main/ofl/caveat/Caveat%5Bwght%5D.ttf" \
             "https://raw.githubusercontent.com/google/fonts/main/ofl/caveat/Caveat%5Bwght%5D.ttf" \
             "https://github.com/google/fonts/raw/main/ofl/caveat/static/Caveat-Regular.ttf"
 
           ls -lh "$FONT_DIR"
-          for f in "$MASHANZHENG" "$CAVEAT"; do
-            if [ ! -s "$f" ]; then
+          missing=0
+          for f in "${FONTS[@]}"; do
+            if [ -s "$f" ]; then
+              echo "ok   $(basename "$f")  ($(wc -c < "$f") bytes)"
+            else
               echo "::error file=$f::font file is missing or empty"
-              exit 1
+              missing=1
             fi
           done
+          if [ "$missing" -ne 0 ]; then
+            echo "::error::handwriting font bootstrap failed — expected 4 bundled .ttf files"
+            exit 1
+          fi
+          echo "All 4 handwriting fonts verified (Yozai / Xiaolai / Jason / Caveat)."
 
       - name: Run unit tests
         run: gradle testDebugUnitTest --stacktrace

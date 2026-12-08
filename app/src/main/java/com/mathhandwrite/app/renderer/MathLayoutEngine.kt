@@ -3,6 +3,7 @@ package com.mathhandwrite.app.renderer
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.Typeface
 import com.mathhandwrite.app.model.AccentType
 import com.mathhandwrite.app.model.MathNode
 import kotlin.math.abs
@@ -35,6 +36,29 @@ object MathLayoutEngine {
     private const val LIMIT_SCALE = 0.55f
     private const val ROOT_INDEX_SCALE = 0.50f
 
+    // --- pen-physics constants (all scaled by the jitter intensity) ------
+
+    /** Per-character optical size swing: ±6% of the nominal size. */
+    private const val SIZE_VARIATION = 0.12f
+
+    /** Per-character rotation swing: ±3.25°. */
+    private const val ROTATION_SWING_DEG = 6.5f
+
+    /** Per-character skew swing around the natural forward lean. */
+    private const val SKEW_SWING = 0.08f
+
+    /** Per-character baseline bounce, as a fraction of the nominal size. */
+    private const val BASELINE_BOUNCE = 0.09f
+
+    /** Per-character tracking rhythm, as a fraction of the glyph advance. */
+    private const val TRACKING_RHYTHM = 0.07f
+
+    /** Bold is a 4% size bump, never [Paint.isFakeBoldText] (which smears pen fonts). */
+    private const val BOLD_SIZE_BUMP = 1.04f
+
+    /** Lateral ghost-stroke offset that reads as a second pen press. */
+    private const val BOLD_PRESS_OFFSET_PX = 0.45f
+
     // Paths are allocated per drawing helper rather than shared on the object,
     // so concurrent renders on different threads cannot corrupt each other.
 
@@ -47,13 +71,22 @@ object MathLayoutEngine {
      *
      * [paint] supplies glyph metrics and is fully restored before returning, so
      * callers may reuse it immediately.
+     *
+     * @param fallbackTypeface handwritten CJK face used for every character that
+     *        `paint` cannot draw itself (Chinese, or any glyph missing from the
+     *        Latin face). `null` keeps the pure `paint.typeface` behaviour.
      */
-    fun measure(node: MathNode, baseTextSizePx: Float, paint: Paint): MathMetrics {
+    fun measure(
+        node: MathNode,
+        baseTextSizePx: Float,
+        paint: Paint,
+        fallbackTypeface: Typeface? = null
+    ): MathMetrics {
         val base = baseTextSizePx.coerceAtLeast(1f)
         val saved = capture(paint)
         return try {
             paint.isAntiAlias = true
-            measureNode(node, base, paint)
+            measureNode(node, base, paint, fallbackTypeface)
         } finally {
             restore(paint, saved)
         }
@@ -65,6 +98,8 @@ object MathLayoutEngine {
      *
      * @param jitterIntensity 0 = mechanical, 1 = natural handwriting wobble.
      * @param rng deterministic source for glyph jitter and stroke wobble.
+     * @param fallbackTypeface handwritten CJK face used per character, so
+     *        Chinese never silently degrades to the printed system font.
      */
     fun draw(
         canvas: Canvas,
@@ -74,14 +109,15 @@ object MathLayoutEngine {
         baseTextSizePx: Float,
         paint: Paint,
         jitterIntensity: Float,
-        rng: Random
+        rng: Random,
+        fallbackTypeface: Typeface? = null
     ) {
         val base = baseTextSizePx.coerceAtLeast(1f)
         val jitter = jitterIntensity.coerceIn(0f, 2f)
         val saved = capture(paint)
         try {
             paint.isAntiAlias = true
-            drawNode(canvas, node, x, baselineY, base, paint, jitter, rng)
+            drawNode(canvas, node, x, baselineY, base, paint, jitter, rng, fallbackTypeface)
         } finally {
             restore(paint, saved)
         }
@@ -91,13 +127,18 @@ object MathLayoutEngine {
     // Measurement
     // =====================================================================
 
-    private fun measureNode(node: MathNode, base: Float, paint: Paint): MathMetrics = when (node) {
+    private fun measureNode(
+        node: MathNode,
+        base: Float,
+        paint: Paint,
+        fallback: Typeface?
+    ): MathMetrics = when (node) {
         is MathNode.Row -> {
             var width = 0f
             var ascent = 0f
             var descent = 0f
             for (child in node.children) {
-                val m = measureNode(child, base, paint)
+                val m = measureNode(child, base, paint, fallback)
                 width += m.width
                 ascent = max(ascent, m.ascent)
                 descent = max(descent, m.descent)
@@ -105,16 +146,17 @@ object MathLayoutEngine {
             MathMetrics(width, ascent, descent)
         }
 
-        is MathNode.Text -> measureRun(node.text, base, paint, node.isItalic, node.isBold)
-        is MathNode.Symbol -> measureRun(node.unicode, base, paint, false, false)
+        is MathNode.Text ->
+            measureRun(node.text, base, paint, node.isItalic, node.isBold, fallback)
+        is MathNode.Symbol -> measureRun(node.unicode, base, paint, false, false, fallback)
         is MathNode.Space -> MathMetrics(max(0f, node.widthEm) * base, 0f, 0f)
-        is MathNode.Fraction -> fractionLayout(node, base, paint).metrics
-        is MathNode.Sqrt -> sqrtLayout(node, base, paint).metrics
-        is MathNode.Script -> scriptLayout(node, base, paint).metrics
-        is MathNode.BigOp -> bigOpLayout(node, base, paint).metrics
-        is MathNode.Delimited -> delimitedLayout(node, base, paint).metrics
-        is MathNode.Matrix -> matrixLayout(node, base, paint).metrics
-        is MathNode.Accent -> accentLayout(node, base, paint).metrics
+        is MathNode.Fraction -> fractionLayout(node, base, paint, fallback).metrics
+        is MathNode.Sqrt -> sqrtLayout(node, base, paint, fallback).metrics
+        is MathNode.Script -> scriptLayout(node, base, paint, fallback).metrics
+        is MathNode.BigOp -> bigOpLayout(node, base, paint, fallback).metrics
+        is MathNode.Delimited -> delimitedLayout(node, base, paint, fallback).metrics
+        is MathNode.Matrix -> matrixLayout(node, base, paint, fallback).metrics
+        is MathNode.Accent -> accentLayout(node, base, paint, fallback).metrics
     }
 
     // =====================================================================
@@ -129,14 +171,15 @@ object MathLayoutEngine {
         base: Float,
         paint: Paint,
         jitter: Float,
-        rng: Random
+        rng: Random,
+        fallback: Typeface?
     ): MathMetrics = when (node) {
         is MathNode.Row -> {
             var cursor = x
             var ascent = 0f
             var descent = 0f
             for (child in node.children) {
-                val m = drawNode(canvas, child, cursor, baselineY, base, paint, jitter, rng)
+                val m = drawNode(canvas, child, cursor, baselineY, base, paint, jitter, rng, fallback)
                 cursor += m.width
                 ascent = max(ascent, m.ascent)
                 descent = max(descent, m.descent)
@@ -145,76 +188,79 @@ object MathLayoutEngine {
         }
 
         is MathNode.Text -> {
-            drawRun(canvas, node.text, x, baselineY, base, paint, jitter, rng, node.isItalic, node.isBold)
-            measureRun(node.text, base, paint, node.isItalic, node.isBold)
+            drawRun(
+                canvas, node.text, x, baselineY, base, paint, jitter, rng,
+                node.isItalic, node.isBold, fallback
+            )
+            measureRun(node.text, base, paint, node.isItalic, node.isBold, fallback)
         }
 
         is MathNode.Symbol -> {
-            drawRun(canvas, node.unicode, x, baselineY, base, paint, jitter, rng, false, false)
-            measureRun(node.unicode, base, paint, false, false)
+            drawRun(canvas, node.unicode, x, baselineY, base, paint, jitter, rng, false, false, fallback)
+            measureRun(node.unicode, base, paint, false, false, fallback)
         }
 
         is MathNode.Space -> MathMetrics(max(0f, node.widthEm) * base, 0f, 0f)
 
         is MathNode.Fraction -> {
-            val layout = fractionLayout(node, base, paint)
+            val layout = fractionLayout(node, base, paint, fallback)
             val partSize = base * FRACTION_PART_SCALE
             drawNode(
                 canvas, node.numerator,
                 x + (layout.width - layout.numMetrics.width) / 2f,
-                baselineY + layout.numBaseline, partSize, paint, jitter, rng
+                baselineY + layout.numBaseline, partSize, paint, jitter, rng, fallback
             )
             drawNode(
                 canvas, node.denominator,
                 x + (layout.width - layout.denMetrics.width) / 2f,
-                baselineY + layout.denBaseline, partSize, paint, jitter, rng
+                baselineY + layout.denBaseline, partSize, paint, jitter, rng, fallback
             )
             drawFractionBar(canvas, x, baselineY, layout, paint, jitter, rng)
             layout.metrics
         }
 
         is MathNode.Sqrt -> {
-            val layout = sqrtLayout(node, base, paint)
+            val layout = sqrtLayout(node, base, paint, fallback)
             node.index?.let { index ->
                 drawNode(
                     canvas, index,
                     x + layout.hookWidth * 0.06f,
                     baselineY + layout.indexBaseline,
                     base * ROOT_INDEX_SCALE,
-                    paint, jitter, rng
+                    paint, jitter, rng, fallback
                 )
             }
             drawNode(
                 canvas, node.radicand,
                 x + layout.hookWidth,
                 baselineY + layout.radicandBaseline,
-                base, paint, jitter, rng
+                base, paint, jitter, rng, fallback
             )
             drawRadical(canvas, x, baselineY, layout, base, paint, jitter, rng)
             layout.metrics
         }
 
         is MathNode.Script -> {
-            val layout = scriptLayout(node, base, paint)
-            drawNode(canvas, node.base, x, baselineY, base, paint, jitter, rng)
+            val layout = scriptLayout(node, base, paint, fallback)
+            drawNode(canvas, node.base, x, baselineY, base, paint, jitter, rng, fallback)
             val scriptX = x + layout.baseMetrics.width + base * 0.03f
             node.sup?.let {
                 drawNode(
                     canvas, it, scriptX, baselineY + layout.supBaseline,
-                    base * SCRIPT_SCALE, paint, jitter, rng
+                    base * SCRIPT_SCALE, paint, jitter, rng, fallback
                 )
             }
             node.sub?.let {
                 drawNode(
                     canvas, it, scriptX, baselineY + layout.subBaseline,
-                    base * SCRIPT_SCALE, paint, jitter, rng
+                    base * SCRIPT_SCALE, paint, jitter, rng, fallback
                 )
             }
             layout.metrics
         }
 
         is MathNode.BigOp -> {
-            val layout = bigOpLayout(node, base, paint)
+            val layout = bigOpLayout(node, base, paint, fallback)
             val limitSize = if (layout.verticalLimits) base * LIMIT_SCALE else base * SCRIPT_SCALE
 
             if (layout.verticalLimits) {
@@ -224,14 +270,14 @@ object MathLayoutEngine {
                         drawNode(
                             canvas, upper,
                             x + (layout.width - w) / 2f,
-                            baselineY + upBase, limitSize, paint, jitter, rng
+                            baselineY + upBase, limitSize, paint, jitter, rng, fallback
                         )
                     }
                 }
                 drawNode(
                     canvas, MathNode.Symbol(node.symbol),
                     x + layout.opOffset, baselineY,
-                    layout.opSize, paint, jitter, rng
+                    layout.opSize, paint, jitter, rng, fallback
                 )
                 node.lower?.let { lower ->
                     layout.lowerBaseline?.let { lowBase ->
@@ -239,7 +285,7 @@ object MathLayoutEngine {
                         drawNode(
                             canvas, lower,
                             x + (layout.width - w) / 2f,
-                            baselineY + lowBase, limitSize, paint, jitter, rng
+                            baselineY + lowBase, limitSize, paint, jitter, rng, fallback
                         )
                     }
                 }
@@ -247,17 +293,23 @@ object MathLayoutEngine {
                 drawNode(
                     canvas, MathNode.Symbol(node.symbol),
                     x, baselineY,
-                    layout.opSize, paint, jitter, rng
+                    layout.opSize, paint, jitter, rng, fallback
                 )
                 val limitX = x + layout.opMetrics.width + base * 0.05f
                 node.upper?.let { upper ->
                     layout.upperBaseline?.let { upBase ->
-                        drawNode(canvas, upper, limitX, baselineY + upBase, limitSize, paint, jitter, rng)
+                        drawNode(
+                            canvas, upper, limitX, baselineY + upBase, limitSize,
+                            paint, jitter, rng, fallback
+                        )
                     }
                 }
                 node.lower?.let { lower ->
                     layout.lowerBaseline?.let { lowBase ->
-                        drawNode(canvas, lower, limitX, baselineY + lowBase, limitSize, paint, jitter, rng)
+                        drawNode(
+                            canvas, lower, limitX, baselineY + lowBase, limitSize,
+                            paint, jitter, rng, fallback
+                        )
                     }
                 }
             }
@@ -265,7 +317,7 @@ object MathLayoutEngine {
         }
 
         is MathNode.Delimited -> {
-            val layout = delimitedLayout(node, base, paint)
+            val layout = delimitedLayout(node, base, paint, fallback)
             drawDelimiter(
                 canvas, node.left, x, baselineY + layout.centerY, layout.delimHeight,
                 base, paint, jitter, rng
@@ -273,7 +325,7 @@ object MathLayoutEngine {
             drawNode(
                 canvas, node.content,
                 x + layout.leftWidth + layout.padding,
-                baselineY, base, paint, jitter, rng
+                baselineY, base, paint, jitter, rng, fallback
             )
             drawDelimiter(
                 canvas, node.right,
@@ -285,7 +337,7 @@ object MathLayoutEngine {
         }
 
         is MathNode.Matrix -> {
-            val layout = matrixLayout(node, base, paint)
+            val layout = matrixLayout(node, base, paint, fallback)
             if (layout.rowBaselines.isNotEmpty()) {
                 drawDelimiter(
                     canvas, node.leftDelim, x, baselineY + layout.centerY, layout.delimHeight,
@@ -301,7 +353,7 @@ object MathLayoutEngine {
                             canvas, rowCells[c],
                             x + xs[c], baselineY + layout.rowBaselines[r],
                             base * MATRIX_CELL_SCALE,
-                            paint, jitter, rng
+                            paint, jitter, rng, fallback
                         )
                     }
                 }
@@ -316,8 +368,8 @@ object MathLayoutEngine {
         }
 
         is MathNode.Accent -> {
-            val layout = accentLayout(node, base, paint)
-            drawNode(canvas, node.content, x, baselineY, base, paint, jitter, rng)
+            val layout = accentLayout(node, base, paint, fallback)
+            drawNode(canvas, node.content, x, baselineY, base, paint, jitter, rng, fallback)
             drawAccentMark(canvas, node.type, x, baselineY, layout, base, paint, jitter, rng)
             layout.metrics
         }
@@ -327,37 +379,96 @@ object MathLayoutEngine {
     // Glyph layer
     // =====================================================================
 
+    /**
+     * True for characters that must always be sourced from the handwritten CJK
+     * face, even when the Latin face technically carries a (printed-looking)
+     * glyph for them.
+     */
+    private fun isCjkChar(ch: Char): Boolean {
+        val code = ch.code
+        return (code in 0x2E80..0x2EFF) ||   // CJK Radicals Supplement
+            (code in 0x3000..0x303F) ||      // CJK punctuation
+            (code in 0x3040..0x30FF) ||      // Kana
+            (code in 0x3100..0x312F) ||      // Bopomofo
+            (code in 0x3200..0x32FF) ||      // Enclosed CJK
+            (code in 0x3400..0x4DBF) ||      // Extension A
+            (code in 0x4E00..0x9FFF) ||      // CJK Unified Ideographs
+            (code in 0xF900..0xFAFF) ||      // Compatibility Ideographs
+            (code in 0xFE30..0xFE4F) ||      // Compatibility forms
+            (code in 0xFF00..0xFFEF)         // Full-width forms
+    }
+
+    /**
+     * Points `paint` at [fallbackTypeface] when [ch] cannot be drawn by the
+     * current face.
+     *
+     * This is what stops Android's implicit fallback from stealing Chinese
+     * characters and painting them with the printed Noto Sans CJK face: we
+     * swap the typeface *per glyph* and restore it immediately afterwards.
+     *
+     * @return `true` when the caller must restore the previous typeface.
+     */
+    private fun switchToFallback(paint: Paint, ch: Char, fallbackTypeface: Typeface?): Boolean {
+        if (fallbackTypeface == null) return false
+        if (paint.typeface === fallbackTypeface) return false
+        if (!isCjkChar(ch) && paint.hasGlyph(ch.toString())) return false
+        paint.typeface = fallbackTypeface
+        return true
+    }
+
     private fun measureRun(
         text: String,
         size: Float,
         paint: Paint,
         italic: Boolean,
-        bold: Boolean
+        bold: Boolean,
+        fallbackTypeface: Typeface?
     ): MathMetrics {
         if (text.isEmpty()) return MathMetrics(0f, 0f, 0f)
-        paint.textSize = size
+        // Bold is a hair of extra size, never isFakeBoldText: the latter smears
+        // thin gel-pen strokes into a fat printed blob.
+        val runSize = if (bold) size * BOLD_SIZE_BUMP else size
+        paint.textSize = runSize
         paint.textSkewX = if (italic) -0.18f else 0f
-        paint.isFakeBoldText = bold
-        val fm = paint.fontMetrics
-        val advance = advanceOf(text, paint)
-        val ascent = max(-fm.ascent, size * 0.62f)
-        val descent = max(fm.descent, size * 0.20f)
+        paint.isFakeBoldText = false
+
+        val primaryTypeface = paint.typeface
+        var advance = 0f
+        var ascent = runSize * 0.62f
+        var descent = runSize * 0.20f
+        for (i in text.indices) {
+            val ch = text[i]
+            val switched = switchToFallback(paint, ch, fallbackTypeface)
+            try {
+                advance += paint.measureText(text, i, i + 1)
+                val fm = paint.fontMetrics
+                ascent = max(ascent, -fm.ascent)
+                descent = max(descent, fm.descent)
+            } finally {
+                if (switched) paint.typeface = primaryTypeface
+            }
+        }
+        paint.textSkewX = 0f
         return MathMetrics(advance, ascent, descent)
     }
 
-    /** Sum of per-character advances, matching [drawRun] exactly. */
-    private fun advanceOf(text: String, paint: Paint): Float {
-        if (text.isEmpty()) return 0f
-        val widths = FloatArray(text.length)
-        paint.getTextWidths(text, widths)
-        var sum = 0f
-        for (i in widths.indices) sum += widths[i]
-        return sum
-    }
-
     /**
-     * Draws [text] one glyph at a time with handwriting jitter: a sub-pixel
-     * offset, a rotation within ±2.5°, and ink alpha between 215 and 255.
+     * Draws [text] one glyph at a time with natural pen physics:
+     *
+     *  - optical size swing of ±6% ([SIZE_VARIATION]) so no two characters are
+     *    stamped from the same mould;
+     *  - rotation swing of ±3.25° ([ROTATION_SWING_DEG]);
+     *  - a natural forward lean (`-0.18` italic, `-0.04` upright) plus a small
+     *    per-character skew swing ([SKEW_SWING]);
+     *  - a baseline bounce of ±4.5% of the size ([BASELINE_BOUNCE]);
+     *  - a horizontal tracking rhythm of ±3.5% of the advance
+     *    ([TRACKING_RHYTHM]);
+     *  - an ink alpha between 215 and 255.
+     *
+     * Bold is expressed as a 4% size bump plus a 0.45px pen double-press instead
+     * of [Paint.isFakeBoldText], which would destroy thin authentic strokes.
+     * Characters the current face cannot draw are switched to
+     * [fallbackTypeface] for that single glyph.
      */
     private fun drawRun(
         canvas: Canvas,
@@ -369,47 +480,75 @@ object MathLayoutEngine {
         jitter: Float,
         rng: Random,
         italic: Boolean,
-        bold: Boolean
+        bold: Boolean,
+        fallbackTypeface: Typeface?
     ) {
         if (text.isEmpty()) return
-        paint.textSize = size
+        val runSize = if (bold) size * BOLD_SIZE_BUMP else size
+        paint.textSize = runSize
         paint.style = Paint.Style.FILL
         paint.textAlign = Paint.Align.LEFT
-        paint.textSkewX = if (italic) -0.18f else 0f
-        paint.isFakeBoldText = bold
+        paint.isFakeBoldText = false
         paint.shader = null
         paint.pathEffect = null
 
+        // Advances are taken at the nominal run size so the pen cursor never
+        // walks away from the box that measureRun() reserved.
         val widths = FloatArray(text.length)
         paint.getTextWidths(text, widths)
 
-        val maxAngle = 2.5f * jitter
-        val offsetScale = size * 0.030f * jitter
+        val primaryTypeface = paint.typeface
+        val baseSkew = if (italic) -0.18f else -0.04f * jitter
         var cursor = x
 
         for (i in text.indices) {
+            val ch = text[i]
             val advance = widths[i]
-            val ch = text[i].toString()
-            if (advance <= 0f && text[i].isWhitespace()) {
+            if (advance <= 0f && ch.isWhitespace()) {
                 cursor += advance
                 continue
             }
-            val dx = (rng.nextFloat() - 0.5f) * 2f * offsetScale
-            val dy = (rng.nextFloat() - 0.5f) * 2f * offsetScale
-            val angle = (rng.nextFloat() - 0.5f) * 2f * maxAngle
+
+            val switched = switchToFallback(paint, ch, fallbackTypeface)
+
+            val charSize = (runSize * (1f + (rng.nextFloat() - 0.5f) * SIZE_VARIATION * jitter))
+                .coerceAtLeast(1f)
+            paint.textSize = charSize
+            paint.textSkewX = baseSkew + (rng.nextFloat() - 0.5f) * SKEW_SWING * jitter
             paint.alpha = 215 + rng.nextInt(0, 41)
 
+            val dx = (rng.nextFloat() - 0.5f) * advance * TRACKING_RHYTHM * jitter
+            val dy = (rng.nextFloat() - 0.5f) * runSize * BASELINE_BOUNCE * jitter
+            val angle = (rng.nextFloat() - 0.5f) * ROTATION_SWING_DEG * jitter
+
+            val glyph = ch.toString()
+            val glyphX = cursor + dx
+            val glyphY = baselineY + dy
+
             canvas.save()
-            if (abs(angle) > 0.01f) canvas.rotate(angle, cursor + advance / 2f, baselineY)
-            canvas.drawText(ch, cursor + dx, baselineY + dy, paint)
+            if (abs(angle) > 0.01f) canvas.rotate(angle, glyphX + advance / 2f, glyphY)
+            canvas.drawText(glyph, glyphX, glyphY, paint)
+            if (bold) {
+                // Second press of the pen: a faint 0.45px ghost stroke reads as
+                // extra pressure without fattening the letterform.
+                paint.alpha = (paint.alpha * 0.55f).toInt().coerceIn(1, 255)
+                canvas.drawText(
+                    glyph,
+                    glyphX + BOLD_PRESS_OFFSET_PX,
+                    glyphY + BOLD_PRESS_OFFSET_PX * 0.35f,
+                    paint
+                )
+            }
             canvas.restore()
 
+            if (switched) paint.typeface = primaryTypeface
             cursor += advance
         }
 
         paint.alpha = 255
         paint.isFakeBoldText = false
         paint.textSkewX = 0f
+        paint.textSize = size
     }
 
     // =====================================================================
@@ -426,10 +565,15 @@ object MathLayoutEngine {
         val metrics: MathMetrics
     )
 
-    private fun fractionLayout(node: MathNode.Fraction, base: Float, paint: Paint): FractionLayout {
+    private fun fractionLayout(
+        node: MathNode.Fraction,
+        base: Float,
+        paint: Paint,
+        fallback: Typeface?
+    ): FractionLayout {
         val partSize = base * FRACTION_PART_SCALE
-        val numMetrics = measureNode(node.numerator, partSize, paint)
-        val denMetrics = measureNode(node.denominator, partSize, paint)
+        val numMetrics = measureNode(node.numerator, partSize, paint, fallback)
+        val denMetrics = measureNode(node.denominator, partSize, paint, fallback)
 
         val pad = base * 0.16f
         val contentWidth = max(numMetrics.width, denMetrics.width)
@@ -495,15 +639,22 @@ object MathLayoutEngine {
         val metrics: MathMetrics
     )
 
-    private fun sqrtLayout(node: MathNode.Sqrt, base: Float, paint: Paint): SqrtLayout {
-        val radicandMetrics = measureNode(node.radicand, base, paint)
+    private fun sqrtLayout(
+        node: MathNode.Sqrt,
+        base: Float,
+        paint: Paint,
+        fallback: Typeface?
+    ): SqrtLayout {
+        val radicandMetrics = measureNode(node.radicand, base, paint, fallback)
         val pad = base * 0.14f
         val hookWidth = base * 0.62f
 
         val contentTop = -radicandMetrics.ascent
         val barY = contentTop - base * 0.12f
 
-        val indexMetrics = node.index?.let { measureNode(it, base * ROOT_INDEX_SCALE, paint) }
+        val indexMetrics = node.index?.let {
+            measureNode(it, base * ROOT_INDEX_SCALE, paint, fallback)
+        }
         val indexBaseline = contentTop + (indexMetrics?.descent ?: 0f) * 0.15f
 
         val width = hookWidth + radicandMetrics.width + pad
@@ -573,15 +724,20 @@ object MathLayoutEngine {
         val metrics: MathMetrics
     )
 
-    private fun scriptLayout(node: MathNode.Script, base: Float, paint: Paint): ScriptLayout {
-        val baseMetrics = measureNode(node.base, base, paint)
+    private fun scriptLayout(
+        node: MathNode.Script,
+        base: Float,
+        paint: Paint,
+        fallback: Typeface?
+    ): ScriptLayout {
+        val baseMetrics = measureNode(node.base, base, paint, fallback)
         val scriptSize = base * SCRIPT_SCALE
 
         val supBaseline = -base * 0.44f
         val subBaseline = base * 0.14f
 
-        val supMetrics = node.sup?.let { measureNode(it, scriptSize, paint) }
-        val subMetrics = node.sub?.let { measureNode(it, scriptSize, paint) }
+        val supMetrics = node.sup?.let { measureNode(it, scriptSize, paint, fallback) }
+        val subMetrics = node.sub?.let { measureNode(it, scriptSize, paint, fallback) }
 
         val scriptWidth = max(supMetrics?.width ?: 0f, subMetrics?.width ?: 0f)
         val width = baseMetrics.width + if (scriptWidth > 0f) scriptWidth + base * 0.03f else 0f
@@ -620,7 +776,12 @@ object MathLayoutEngine {
         val metrics: MathMetrics
     )
 
-    private fun bigOpLayout(node: MathNode.BigOp, base: Float, paint: Paint): BigOpLayout {
+    private fun bigOpLayout(
+        node: MathNode.BigOp,
+        base: Float,
+        paint: Paint,
+        fallback: Typeface?
+    ): BigOpLayout {
         val symbol = node.symbol
         val isIntegral = symbol.contains('∫')
         val isWord = symbol.equals("lim", ignoreCase = true) ||
@@ -633,10 +794,10 @@ object MathLayoutEngine {
             else -> base * 1.62f
         }
 
-        val opMetrics = measureRun(symbol, opSize, paint, false, false)
+        val opMetrics = measureRun(symbol, opSize, paint, false, false, fallback)
         val limitSize = base * if (isIntegral) SCRIPT_SCALE else LIMIT_SCALE
-        val upperMetrics = node.upper?.let { measureNode(it, limitSize, paint) }
-        val lowerMetrics = node.lower?.let { measureNode(it, limitSize, paint) }
+        val upperMetrics = node.upper?.let { measureNode(it, limitSize, paint, fallback) }
+        val lowerMetrics = node.lower?.let { measureNode(it, limitSize, paint, fallback) }
 
         if (isIntegral) {
             // Limits ride to the right of the sign, classical notation style.
@@ -714,9 +875,10 @@ object MathLayoutEngine {
     private fun delimitedLayout(
         node: MathNode.Delimited,
         base: Float,
-        paint: Paint
+        paint: Paint,
+        fallback: Typeface?
     ): DelimitedLayout {
-        val contentMetrics = measureNode(node.content, base, paint)
+        val contentMetrics = measureNode(node.content, base, paint, fallback)
         val delimHeight = max(base * 1.2f, contentMetrics.height * 1.10f)
         val leftWidth = delimiterWidth(node.left, delimHeight, base)
         val rightWidth = delimiterWidth(node.right, delimHeight, base)
@@ -873,7 +1035,12 @@ object MathLayoutEngine {
         val metrics: MathMetrics
     )
 
-    private fun matrixLayout(node: MathNode.Matrix, base: Float, paint: Paint): MatrixLayout {
+    private fun matrixLayout(
+        node: MathNode.Matrix,
+        base: Float,
+        paint: Paint,
+        fallback: Typeface?
+    ): MatrixLayout {
         val rows = node.rows
         if (rows.isEmpty() || rows.all { it.isEmpty() }) {
             return MatrixLayout(
@@ -893,7 +1060,8 @@ object MathLayoutEngine {
         val cellMetrics = Array(rowCount) { r ->
             Array(colCount) { c ->
                 val cell = rows[r].getOrNull(c)
-                if (cell == null) MathMetrics(0f, 0f, 0f) else measureNode(cell, cellSize, paint)
+                if (cell == null) MathMetrics(0f, 0f, 0f)
+                else measureNode(cell, cellSize, paint, fallback)
             }
         }
 
@@ -988,8 +1156,13 @@ object MathLayoutEngine {
         val metrics: MathMetrics
     )
 
-    private fun accentLayout(node: MathNode.Accent, base: Float, paint: Paint): AccentLayout {
-        val contentMetrics = measureNode(node.content, base, paint)
+    private fun accentLayout(
+        node: MathNode.Accent,
+        base: Float,
+        paint: Paint,
+        fallback: Typeface?
+    ): AccentLayout {
+        val contentMetrics = measureNode(node.content, base, paint, fallback)
         val gap = base * 0.10f
         val markHeight = when (node.type) {
             AccentType.VECTOR -> base * 0.34f
@@ -1128,7 +1301,8 @@ object MathLayoutEngine {
         val strokeJoin: Paint.Join,
         val alpha: Int,
         val fakeBold: Boolean,
-        val antialias: Boolean
+        val antialias: Boolean,
+        val typeface: Typeface?
     )
 
     private fun capture(paint: Paint): PaintState = PaintState(
@@ -1141,7 +1315,10 @@ object MathLayoutEngine {
         strokeJoin = paint.strokeJoin,
         alpha = paint.alpha,
         fakeBold = paint.isFakeBoldText,
-        antialias = paint.isAntiAlias
+        antialias = paint.isAntiAlias,
+        // Per-glyph CJK switching mutates the typeface mid-run; remember it so a
+        // failure can never leak a fallback face into the caller's paint.
+        typeface = paint.typeface
     )
 
     private fun restore(paint: Paint, state: PaintState) {
@@ -1155,5 +1332,6 @@ object MathLayoutEngine {
         paint.alpha = state.alpha
         paint.isFakeBoldText = state.fakeBold
         paint.isAntiAlias = state.antialias
+        paint.typeface = state.typeface
     }
 }

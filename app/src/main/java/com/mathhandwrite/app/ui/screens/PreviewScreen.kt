@@ -544,6 +544,12 @@ private fun StylePanel(
             }
         }
 
+        Text(
+            text = "内置悠哉/小赖/清松 3 款真实硬笔手写体，英文与自定义字体自动补全中文硬笔字形",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
         SliderRow(

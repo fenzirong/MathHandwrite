@@ -35,11 +35,16 @@ enum class InkColor(val displayName: String, val argb: Int) {
  * [assetFileName] points into `assets/fonts/`; `null` means the family is
  * resolved at runtime (system serif or a user-supplied file).
  */
-enum class HandwritingFont(val displayName: String, val assetFileName: String?) {
-    CHINESE_HAND("手写中文(马善政)", "MaShanZheng-Regular.ttf"),
-    ENGLISH_HAND("手写英文(Caveat)", "Caveat-Regular.ttf"),
-    SYSTEM_SERIF("系统衬线体", null),
-    CUSTOM("自定义字体", null)
+enum class HandwritingFont(
+    val displayName: String,
+    val assetFileName: String?,
+    val cjkFallbackAsset: String? = "Yozai-Regular.ttf"
+) {
+    PEN_YOZAI("悠哉手写体 (推荐)", "Yozai-Regular.ttf", "Yozai-Regular.ttf"),
+    PEN_XIAOLAI("小赖硬笔手写", "XiaolaiSC-Regular.ttf", "Yozai-Regular.ttf"),
+    PEN_JASON("清松中性笔手写", "JasonHandwriting-Regular.ttf", "Yozai-Regular.ttf"),
+    ENGLISH_CAVEAT("英文手写+中文硬笔", "Caveat-Regular.ttf", "Yozai-Regular.ttf"),
+    CUSTOM("自定义字体", null, "Yozai-Regular.ttf")
 }
 
 /** Camera photo realism filter presets applied on top of rendered pages. */
@@ -63,11 +68,11 @@ enum class PhotoFilterPreset(val displayName: String) {
 data class RenderConfig(
     val paperStyle: PaperStyle = PaperStyle.LINED,
     val inkColor: InkColor = InkColor.BLACK_GEL,
-    val font: HandwritingFont = HandwritingFont.CHINESE_HAND,
+    val font: HandwritingFont = HandwritingFont.PEN_YOZAI,
     val customFontPath: String? = null,
     val fontSizeSp: Float = 24f,
     val lineSpacingMultiplier: Float = 1.65f,
-    val jitterIntensity: Float = 0.55f,
+    val jitterIntensity: Float = 0.65f,
     val paperTextureEnabled: Boolean = true,
     val photoFilterPreset: PhotoFilterPreset = PhotoFilterPreset.NONE,
     val perspectiveTilt: Float = 0f,

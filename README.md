@@ -22,10 +22,27 @@
 - 可折叠风格面板：
   - **纸张**：纯白纸 / 横线作业纸 / 数学方格纸 / 试卷答题纸 / 护眼米黄纸
   - **笔迹**：黑色中性笔 / 蓝色圆珠笔 / 蓝黑钢笔 / 2B 铅笔
-  - **字体**：手写中文(马善政) / 手写英文(Caveat) / 系统衬线体 / **导入自定义 .ttf、.otf**
+  - **字体**：悠哉手写体（推荐）/ 小赖硬笔手写 / 清松中性笔手写 / 英文手写 Caveat / **导入自定义 .ttf、.otf**，英文与自定义字体自动补全中文硬笔字形
   - **滑块**：字号 16–36、行距 1.2–2.2、笔迹抖动 0–100%
   - **纸张纹理**开关与「随机笔迹抖动」按钮（换 seed，每次都是不同的手写感）
 - 底部固定操作：**保存到相册**（全部页面）与 **分享图片**
+
+### 手写字体与中文自动补全（v1.2.0 重做）
+
+v1.2.0 把原来"一款中文字体 + 一款英文字体"的方案整个换掉：现在是 **3 款真实硬笔手写体**，外加**中文硬笔字形自动补全**。
+
+| 风格 Chip | 字体文件（`app/src/main/assets/fonts/`） | 笔迹特点 | 中文覆盖 |
+| --- | --- | --- | --- |
+| 悠哉手写体（推荐） | `Yozai-Regular.ttf` | 中性笔手写，字面偏小、笔画均匀，最耐看 | 原生全量 |
+| 小赖硬笔手写 | `XiaolaiSC-Regular.ttf` | 濑户字体衍生的硬笔手写，转折硬、学生感强 | 原生全量 |
+| 清松中性笔手写 | `JasonHandwriting-Regular.ttf` | 稿纸原子笔手写，最像随手抄下来的作业 | 原生全量 |
+| 英文手写+中文硬笔 | `Caveat-Regular.ttf` | 英文/数字取 Caveat，中文自动换成硬笔字形 | 自动补全 |
+| 自定义字体 | 用户导入 `.ttf` / `.otf` | 用自己（或网上找的）手写字体 | 自动补全 |
+
+- **中文自动补全（CJK 双字体回退）**：`HandwritingFont` 的每个成员都带 `cjkFallbackAsset`，Caveat 和自定义字体遇到缺字时自动回落到悠哉硬笔字形 —— 不会再出现"英文手写体 + 系统黑体中文"的违和混排
+- **手写物理升级**：基线正弦漂移 + 左边距呼吸偏移 + 逐字旋转/位移抖动 + 笔压不透明度起伏，同一份文稿每次渲染都带一点自然误差；`RenderConfig.seed` 固定时结果依旧完全可复现
+- 自定义字体导入后点一次「生成手写图片」即可看到效果，缺字自动走补全路径
+- 字体选择器是横向可滚动的 Chip 行，Chip 文案直接来自 `HandwritingFont.displayName`，新增枚举成员不需要改 UI
 
 ### 真实拍照滤镜与页面裁剪（Tab 2 → 风格面板）
 
@@ -56,6 +73,32 @@
 
 - 支持系统分享进入：其他 App 选中文字「分享 → MathHandwrite」直接排版；分享图片则直接进入识别
 - Material 3，墨蓝 + 暖纸配色，完整深色模式
+
+---
+
+## 更新日志
+
+### v1.2.0
+
+**字体：从 1 款中文字体 → 3 款真实硬笔手写体**
+
+| 变更 | 说明 |
+| --- | --- |
+| ➕ 新增 | 悠哉手写体 `Yozai-Regular.ttf`（新默认）、小赖硬笔手写 `XiaolaiSC-Regular.ttf`、清松中性笔手写 `JasonHandwriting-Regular.ttf` |
+| ➖ 移除 | 马善政毛笔体 `MaShanZheng-Regular.ttf` —— 毛笔味太重，不像中性笔写出来的作业 |
+| ♻️ 重构 | `HandwritingFont` 枚举改为 `PEN_YOZAI` / `PEN_XIAOLAI` / `PEN_JASON` / `ENGLISH_CAVEAT` / `CUSTOM`，每项带 `assetFileName` 与 `cjkFallbackAsset` |
+| 🌏 新增 | 自动 CJK 双字体回退：Caveat 与自定义字体缺中文时用悠哉硬笔字形补全 |
+| ✍️ 升级 | 手写物理：基线正弦漂移、左边距呼吸、逐字旋转/位移抖动、笔压不透明度起伏 |
+| 🖥️ 变更 | CI 与发版流水线的 `Verify handwriting fonts` 改为校验这 4 款字体；4 个 `.ttf` 全部随仓库提交，校验命中即结束，缺失时才按上游仓库回退下载 |
+| 🧩 变更 | `PreviewScreen` 字体 Chip 直接遍历 `HandwritingFont.entries`，下方新增一行说明文案 |
+
+**为什么换字体**：马善政体是毛笔楷书，笔画粗细悬殊、提按明显，写在横线纸上一眼假；作业本上的字是圆珠笔/中性笔写的，笔画粗细基本均匀、字面更小、行内基线会轻微起伏。悠哉（YozFont 衍生）、小赖（濑户字体衍生）、清松（稿纸原子笔）都是真实手写扫描做出来的字形，配上手写物理才像真的抄的。
+
+### v1.1.0
+
+- 新增真实拍照滤镜与页面裁剪：透视倾斜、桌面光影、相机噪点、自动裁剪空白底部
+- 拆分 Android CI（debug APK）与 Release Signed APK（R8 + 签名 + GitHub Release）两条独立流水线
+- 支持系统分享进入、AI 视觉公式识别（OpenAI 兼容协议）
 
 ---
 
@@ -120,7 +163,7 @@ Checkout (fetch-depth: 0)
   → JDK 17 / Gradle 8.10.2
   → Resolve & auto-create tag      # 推导 TAG_NAME / VERSION_NAME / VERSION_CODE
   → Decode release keystore        # 有 secret 就解码，没有就生成临时 PKCS12
-  → Verify handwriting fonts       # 缺失则从 Google Fonts 下载
+  → Verify handwriting fonts       # 校验 4 款内置字体（随仓库提交），缺失时才回退下载
   → gradle testDebugUnitTest
   → gradle assembleRelease -PversionName=… -PversionCode=…
   → apksigner / jarsigner 验证签名 + 生成 SHA256SUMS.txt

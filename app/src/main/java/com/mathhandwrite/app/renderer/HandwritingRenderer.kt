@@ -6,6 +6,7 @@ import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RectF
+import android.graphics.Typeface
 import com.mathhandwrite.app.model.DocumentBlock
 import com.mathhandwrite.app.model.InlineRun
 import com.mathhandwrite.app.model.MathNode
@@ -49,17 +50,34 @@ class HandwritingRenderer(private val context: Context) {
         val textSizePx = resolveTextSizePx(config)
         val lineHeightPx = max(textSizePx * 1.02f, textSizePx * config.lineSpacingMultiplier)
 
+        val intensity = config.jitterIntensity.coerceIn(0f, 2f)
+
+        // Every hand-wobble amplitude is proportional to the *text size*, not to
+        // a hardcoded pixel count. On a 1240px A4 page a 46.8px glyph therefore
+        // drifts by ~2.6px, and the same config behaves identically on any
+        // screen density — no more invisible 2px jitter on high-DPI phones.
+        val driftAmplitude = textSizePx * 0.055f * intensity
+        val maxDrift = textSizePx * 0.095f * intensity
+        val marginBreath = textSizePx * 0.22f * intensity
+
         val rng = Random(config.seed)
 
+        // Primary handwritten face + the CJK face that must supply every
+        // Chinese glyph (otherwise Android silently paints printed Noto Sans).
+        val typefaces = fontManager.getTypefaces(config)
+        val cjkFallback: Typeface? = typefaces.cjkFallback
+
         val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG)
-        paint.typeface = fontManager.getTypeface(config)
+        paint.typeface = typefaces.primary
         paint.textSize = textSizePx
         paint.color = config.inkColor.argb
         paint.style = Paint.Style.FILL
         paint.strokeCap = Paint.Cap.ROUND
         paint.strokeJoin = Paint.Join.ROUND
 
-        val lines = buildLines(blocks, paint, textSizePx, contentWidth, lineHeightPx)
+        val lines = buildLines(
+            blocks, paint, textSizePx, contentWidth, lineHeightPx, cjkFallback
+        )
 
         val pageBottom = (pageHeight - margin).toFloat()
         val bitmaps = ArrayList<Bitmap>()
@@ -96,15 +114,14 @@ class HandwritingRenderer(private val context: Context) {
             marginWalk = 0f
         }
 
-        // Advance the drift channels by one line. Amplitude stays under
-        // 1.75px so ascenders never collide with the line above.
+        // Advance the drift channels by one line. Amplitudes scale with the text
+        // size, so ascenders never collide with the line above at any size.
         fun advanceDrift() {
-            val intensity = config.jitterIntensity.coerceIn(0f, 2f)
             driftPhase += 0.55f + rng.nextFloat() * 0.25f
-            driftWalk = (driftWalk * 0.72f + (rng.nextFloat() - 0.5f) * 1.4f)
-                .coerceIn(-2.5f * intensity, 2.5f * intensity)
-            marginWalk = (marginWalk * 0.66f + (rng.nextFloat() - 0.5f) * 2.2f)
-                .coerceIn(-4.0f * intensity, 4.0f * intensity)
+            driftWalk = (driftWalk * 0.72f + (rng.nextFloat() - 0.5f) * maxDrift * 0.55f)
+                .coerceIn(-maxDrift * 0.72f, maxDrift * 0.72f)
+            marginWalk = (marginWalk * 0.66f + (rng.nextFloat() - 0.5f) * marginBreath * 0.50f)
+                .coerceIn(-marginBreath * 0.72f, marginBreath * 0.72f)
         }
 
         for (line in lines) {
@@ -142,12 +159,8 @@ class HandwritingRenderer(private val context: Context) {
                     }
 
                     // --- line-level baseline drift ---------------------------
-                    val intensity = config.jitterIntensity.coerceIn(0f, 2f)
-                    val wave = sin(driftPhase) * DRIFT_AMPLITUDE_PX * intensity
-                    val drift = (wave + driftWalk).coerceIn(
-                        -MAX_DRIFT_PX * intensity,
-                        MAX_DRIFT_PX * intensity
-                    )
+                    val wave = sin(driftPhase) * driftAmplitude
+                    val drift = (wave + driftWalk).coerceIn(-maxDrift, maxDrift)
                     baseline += drift
 
                     var drawX = if (line.centered) {
@@ -158,20 +171,30 @@ class HandwritingRenderer(private val context: Context) {
 
                     // --- left-margin breathing ------------------------------
                     if (!line.centered) {
-                        val breathe = ((rng.nextFloat() - 0.5f) * 12f * intensity + marginWalk)
-                            .coerceIn(-MARGIN_BREATH_PX * intensity, MARGIN_BREATH_PX * intensity)
+                        val breathe = ((rng.nextFloat() - 0.5f) * marginBreath * 0.9f + marginWalk)
+                            .coerceIn(-marginBreath, marginBreath)
                         drawX += breathe
                     }
                     if (drawX < margin) drawX = margin.toFloat()
 
+                    // --- very slight per-line slope --------------------------
+                    // A real sheet is never ruled perfectly parallel to the
+                    // paper edge: each line leans up or down by up to ±0.45°,
+                    // applied progressively from the start of the line.
+                    val lineSlope = (rng.nextFloat() - 0.5f) * 2f * LINE_SLOPE_RAD * intensity
+                    val lineStartX = drawX
+
                     for (atom in line.atoms) {
-                        drawAtom(canvas, atom, drawX, baseline, paint, config, rng)
+                        val atomBaseline = baseline + (drawX - lineStartX) * lineSlope
+                        drawAtom(
+                            canvas, atom, drawX, atomBaseline, paint, config, rng, cjkFallback
+                        )
                         drawX += atom.width
                     }
 
                     // Ink extent: the baseline plus the descenders, plus a hair
                     // for ink bleed and the jitter spill of a few glyphs.
-                    val atomBottom = baseline + line.descent + intensity * 3.2f
+                    val atomBottom = baseline + line.descent + textSizePx * 0.07f * intensity
                     if (atomBottom > maxDrawnY) maxDrawnY = atomBottom
 
                     val leading = max(
@@ -217,7 +240,8 @@ class HandwritingRenderer(private val context: Context) {
         paint: Paint,
         bodySize: Float,
         contentWidth: Float,
-        lineHeightPx: Float
+        lineHeightPx: Float,
+        fallbackTypeface: Typeface?
     ): List<Line> {
         val out = ArrayList<Line>()
 
@@ -225,20 +249,28 @@ class HandwritingRenderer(private val context: Context) {
             when (block) {
                 is DocumentBlock.Heading -> {
                     val size = bodySize * headingScale(block.level)
-                    val atoms = buildAtoms(block.runs, size, true, paint, contentWidth)
+                    val atoms = buildAtoms(
+                        block.runs, size, true, paint, contentWidth, fallbackTypeface
+                    )
                     if (out.isNotEmpty()) out.add(Line.spacer(lineHeightPx * 0.22f))
                     out.addAll(wrapAtoms(atoms, contentWidth, 0f, 0f))
                     out.add(Line.spacer(lineHeightPx * 0.30f))
                 }
 
                 is DocumentBlock.Paragraph -> {
-                    val atoms = buildAtoms(block.runs, bodySize, false, paint, contentWidth)
+                    val atoms = buildAtoms(
+                        block.runs, bodySize, false, paint, contentWidth, fallbackTypeface
+                    )
                     out.addAll(wrapAtoms(atoms, contentWidth, 0f, 0f))
                 }
 
                 is DocumentBlock.BulletItem -> {
-                    val prefixAtom = buildPrefixAtom(block.prefix, bodySize, paint)
-                    val body = buildAtoms(block.runs, bodySize, false, paint, contentWidth)
+                    val prefixAtom = buildPrefixAtom(
+                        block.prefix, bodySize, paint, fallbackTypeface
+                    )
+                    val body = buildAtoms(
+                        block.runs, bodySize, false, paint, contentWidth, fallbackTypeface
+                    )
                     val hangIndent = if (prefixAtom != null) {
                         prefixAtom.width + bodySize * 0.18f
                     } else {
@@ -252,7 +284,11 @@ class HandwritingRenderer(private val context: Context) {
 
                 is DocumentBlock.DisplayMath -> {
                     out.add(Line.spacer(lineHeightPx * 0.18f))
-                    out.add(buildDisplayMathLine(block.node, bodySize * 1.22f, contentWidth, paint))
+                    out.add(
+                        buildDisplayMathLine(
+                            block.node, bodySize * 1.22f, contentWidth, paint, fallbackTypeface
+                        )
+                    )
                     out.add(Line.spacer(lineHeightPx * 0.24f))
                 }
 
@@ -274,7 +310,8 @@ class HandwritingRenderer(private val context: Context) {
         size: Float,
         forceBold: Boolean,
         paint: Paint,
-        maxWidth: Float
+        maxWidth: Float,
+        fallbackTypeface: Typeface?
     ): List<Atom> {
         val atoms = ArrayList<Atom>()
 
@@ -287,12 +324,16 @@ class HandwritingRenderer(private val context: Context) {
                             atoms.add(Atom.forcedBreak(size))
                             continue
                         }
-                        atoms.addAll(textAtoms(token, size, bold, run.italic, paint, maxWidth))
+                        atoms.addAll(
+                            textAtoms(
+                                token, size, bold, run.italic, paint, maxWidth, fallbackTypeface
+                            )
+                        )
                     }
                 }
 
                 is InlineRun.InlineMath -> {
-                    val m = MathLayoutEngine.measure(run.node, size, paint)
+                    val m = MathLayoutEngine.measure(run.node, size, paint, fallbackTypeface)
                     atoms.add(
                         Atom(
                             text = null,
@@ -311,9 +352,14 @@ class HandwritingRenderer(private val context: Context) {
         return atoms
     }
 
-    private fun buildPrefixAtom(prefix: String, size: Float, paint: Paint): Atom? {
+    private fun buildPrefixAtom(
+        prefix: String,
+        size: Float,
+        paint: Paint,
+        fallbackTypeface: Typeface?
+    ): Atom? {
         if (prefix.isEmpty()) return null
-        val m = measureToken(prefix, size, false, false, paint)
+        val m = measureToken(prefix, size, false, false, paint, fallbackTypeface)
         return Atom(
             text = prefix,
             node = null,
@@ -332,16 +378,19 @@ class HandwritingRenderer(private val context: Context) {
         bold: Boolean,
         italic: Boolean,
         paint: Paint,
-        maxWidth: Float
+        maxWidth: Float,
+        fallbackTypeface: Typeface?
     ): List<Atom> {
-        val m = measureToken(token, size, bold, italic, paint)
+        val m = measureToken(token, size, bold, italic, paint, fallbackTypeface)
         if (m.width <= maxWidth || token.length <= 1) {
             return listOf(Atom(token, null, size, bold, italic, m.width, m.ascent, m.descent))
         }
         // Over-long Latin token: fall back to per-character atoms so it can wrap.
         val out = ArrayList<Atom>(token.length)
         for (ch in token) {
-            val cm = measureToken(ch.toString(), size, bold, italic, paint)
+            val cm = measureToken(
+                ch.toString(), size, bold, italic, paint, fallbackTypeface
+            )
             out.add(Atom(ch.toString(), null, size, bold, italic, cm.width, cm.ascent, cm.descent))
         }
         return out
@@ -349,29 +398,58 @@ class HandwritingRenderer(private val context: Context) {
 
     private class TokenMetrics(val width: Float, val ascent: Float, val descent: Float)
 
+    /**
+     * Measures [token] the same way [MathLayoutEngine.draw] will paint it.
+     *
+     * Every character is measured with the typeface that will actually draw it:
+     * `typefaces.cjkFallback` for CJK and for any glyph the primary face is
+     * missing. That keeps line-breaking widths 100% accurate — measuring a
+     * Chinese glyph with an English face yields the wrong advance and produces
+     * ragged right edges.
+     *
+     * Bold is a 4% size bump, never `isFakeBoldText`, which would smear the thin
+     * gel-pen strokes the renderer is emulating.
+     */
     private fun measureToken(
         token: String,
         size: Float,
         bold: Boolean,
         italic: Boolean,
-        paint: Paint
+        paint: Paint,
+        fallbackTypeface: Typeface?
     ): TokenMetrics {
-        paint.textSize = size
+        val runSize = if (bold) size * BOLD_SIZE_BUMP else size
+        paint.textSize = runSize
         paint.textSkewX = if (italic) -0.18f else 0f
-        paint.isFakeBoldText = bold
-        val fm = paint.fontMetrics
-        val width = paint.measureText(token)
+        paint.isFakeBoldText = false
+
+        val primaryTypeface = paint.typeface
+        var width = 0f
+        var ascent = runSize * 0.60f
+        var descent = runSize * 0.18f
+
+        for (i in token.indices) {
+            val ch = token[i]
+            val switched = fallbackTypeface != null &&
+                primaryTypeface !== fallbackTypeface &&
+                (isCjk(ch) || !paint.hasGlyph(ch.toString()))
+            if (switched) paint.typeface = fallbackTypeface
+            try {
+                width += paint.measureText(token, i, i + 1)
+                val fm = paint.fontMetrics
+                ascent = max(ascent, -fm.ascent)
+                descent = max(descent, fm.descent)
+            } finally {
+                if (switched) paint.typeface = primaryTypeface
+            }
+        }
         paint.textSkewX = 0f
         paint.isFakeBoldText = false
 
         if (token.all { it.isWhitespace() }) {
             return TokenMetrics(width, 0f, 0f)
         }
-        return TokenMetrics(
-            width = width,
-            ascent = max(-fm.ascent, size * 0.60f),
-            descent = max(fm.descent, size * 0.18f)
-        )
+        return TokenMetrics(width = width, ascent = ascent, descent = descent)
     }
 
     /**
@@ -504,16 +582,17 @@ class HandwritingRenderer(private val context: Context) {
         node: MathNode,
         preferredSize: Float,
         contentWidth: Float,
-        paint: Paint
+        paint: Paint,
+        fallbackTypeface: Typeface?
     ): Line {
         var size = preferredSize.coerceAtLeast(6f)
-        var metrics = MathLayoutEngine.measure(node, size, paint)
+        var metrics = MathLayoutEngine.measure(node, size, paint, fallbackTypeface)
 
         // Auto-shrink so long equations never clip past the content width.
         if (metrics.width > contentWidth && metrics.width > 0f) {
             val scale = (contentWidth / metrics.width) * 0.985f
             size = (size * scale).coerceAtLeast(4f)
-            metrics = MathLayoutEngine.measure(node, size, paint)
+            metrics = MathLayoutEngine.measure(node, size, paint, fallbackTypeface)
         }
 
         val atom = Atom(
@@ -558,7 +637,8 @@ class HandwritingRenderer(private val context: Context) {
         baselineY: Float,
         paint: Paint,
         config: RenderConfig,
-        rng: Random
+        rng: Random,
+        fallbackTypeface: Typeface?
     ) {
         val node = atom.node ?: MathNode.Text(atom.text.orEmpty(), atom.italic, atom.bold)
         val intensity = config.jitterIntensity.coerceIn(0f, 2f)
@@ -569,7 +649,9 @@ class HandwritingRenderer(private val context: Context) {
 
         if (alpha >= 252 || atom.width <= 0f) {
             // Full pressure: no layer, no cost.
-            MathLayoutEngine.draw(canvas, node, x, baselineY, atom.size, paint, intensity, rng)
+            MathLayoutEngine.draw(
+                canvas, node, x, baselineY, atom.size, paint, intensity, rng, fallbackTypeface
+            )
             return
         }
 
@@ -582,7 +664,9 @@ class HandwritingRenderer(private val context: Context) {
         )
         val layer = canvas.saveLayerAlpha(bounds, alpha)
         try {
-            MathLayoutEngine.draw(canvas, node, x, baselineY, atom.size, paint, intensity, rng)
+            MathLayoutEngine.draw(
+                canvas, node, x, baselineY, atom.size, paint, intensity, rng, fallbackTypeface
+            )
         } finally {
             canvas.restoreToCount(layer)
         }
@@ -641,10 +725,21 @@ class HandwritingRenderer(private val context: Context) {
     // Helpers
     // =====================================================================
 
+    /**
+     * Text size in *page* pixels.
+     *
+     * Typography is a property of the page, not of the phone screen: a
+     * 1240×1754 A4 sheet must always hold roughly 22 Chinese characters per
+     * line, like a real notebook or exam answer sheet. Deriving the size from
+     * `scaledDensity` made glyphs balloon on high-DPI phones — and because the
+     * jitter was a fixed pixel count, it then looked invisible next to the
+     * oversized text.
+     *
+     * At the default `fontSizeSp = 24` on a 1240px page this yields ~46.8px.
+     */
     private fun resolveTextSizePx(config: RenderConfig): Float {
-        val density = context.resources.displayMetrics.scaledDensity
-        val safeDensity = if (density.isFinite() && density > 0f) density else 1f
-        return (config.fontSizeSp * safeDensity).coerceIn(6f, 320f)
+        val pageScale = config.pageWidthPx.coerceAtLeast(64) / A4_REFERENCE_WIDTH_PX
+        return (config.fontSizeSp * BASE_TEXT_SCALE * pageScale).coerceIn(18f, 160f)
     }
 
     private fun headingScale(level: Int): Float = when (level.coerceAtLeast(1)) {
@@ -706,14 +801,17 @@ class HandwritingRenderer(private val context: Context) {
     private companion object {
         const val NEWLINE = "\n"
 
-        /** Peak amplitude of the slow sinusoidal baseline wave, in px at jitter 1.0. */
-        const val DRIFT_AMPLITUDE_PX = 2.1f
+        /** Reference A4 page width in px; all type sizes are derived from it. */
+        const val A4_REFERENCE_WIDTH_PX = 1240f
 
-        /** Hard clamp on total baseline drift (wave + random walk), px at jitter 1.0. */
-        const val MAX_DRIFT_PX = 3.5f
+        /** `fontSizeSp` -> page px multiplier giving ~22 CJK chars per line. */
+        const val BASE_TEXT_SCALE = 1.95f
 
-        /** Peak left-margin breathing offset, px at jitter 1.0. */
-        const val MARGIN_BREATH_PX = 6f
+        /** Peak per-line slope, in radians: ±0.45° at jitter 1.0. */
+        const val LINE_SLOPE_RAD = 0.007854f
+
+        /** Bold is a 4% size bump instead of `isFakeBoldText`. */
+        const val BOLD_SIZE_BUMP = 1.04f
 
         /** Half-range of the per-atom ink alpha swing, around 232. */
         const val PRESSURE_ALPHA_RANGE = 12f
