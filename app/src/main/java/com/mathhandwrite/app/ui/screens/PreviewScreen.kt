@@ -102,6 +102,8 @@ fun PreviewScreen(
     onLineSpacingChange: (Float) -> Unit,
     onJitterChange: (Float) -> Unit,
     onTextureToggle: (Boolean) -> Unit,
+    onInkWarpToggle: (Boolean) -> Unit,
+    onPageCurlToggle: (Boolean) -> Unit,
     onPhotoFilterPresetChange: (PhotoFilterPreset) -> Unit,
     onAutoCropToggle: (Boolean) -> Unit,
     onPerspectiveTiltChange: (Float) -> Unit,
@@ -224,6 +226,8 @@ fun PreviewScreen(
                         onLineSpacingChange = onLineSpacingChange,
                         onJitterChange = onJitterChange,
                         onTextureToggle = onTextureToggle,
+                        onInkWarpToggle = onInkWarpToggle,
+                        onPageCurlToggle = onPageCurlToggle,
                         onPhotoFilterPresetChange = onPhotoFilterPresetChange,
                         onAutoCropToggle = onAutoCropToggle,
                         onPerspectiveTiltChange = onPerspectiveTiltChange,
@@ -447,6 +451,8 @@ private fun StylePanel(
     onLineSpacingChange: (Float) -> Unit,
     onJitterChange: (Float) -> Unit,
     onTextureToggle: (Boolean) -> Unit,
+    onInkWarpToggle: (Boolean) -> Unit,
+    onPageCurlToggle: (Boolean) -> Unit,
     onPhotoFilterPresetChange: (PhotoFilterPreset) -> Unit,
     onAutoCropToggle: (Boolean) -> Unit,
     onPerspectiveTiltChange: (Float) -> Unit,
@@ -605,6 +611,8 @@ private fun StylePanel(
             config = config,
             onPhotoFilterPresetChange = onPhotoFilterPresetChange,
             onAutoCropToggle = onAutoCropToggle,
+            onInkWarpToggle = onInkWarpToggle,
+            onPageCurlToggle = onPageCurlToggle,
             onPerspectiveTiltChange = onPerspectiveTiltChange,
             onShadowLightingChange = onShadowLightingChange,
             onCameraGrainChange = onCameraGrainChange,
@@ -660,6 +668,8 @@ private fun PhotoRealismPanel(
     config: RenderConfig,
     onPhotoFilterPresetChange: (PhotoFilterPreset) -> Unit,
     onAutoCropToggle: (Boolean) -> Unit,
+    onInkWarpToggle: (Boolean) -> Unit,
+    onPageCurlToggle: (Boolean) -> Unit,
     onPerspectiveTiltChange: (Float) -> Unit,
     onShadowLightingChange: (Float) -> Unit,
     onCameraGrainChange: (Float) -> Unit,
@@ -736,6 +746,21 @@ private fun PhotoRealismPanel(
             )
         }
 
+        // ---- 超拟真物理引擎开关（v1.5.0）---------------------------------
+        ToggleSettingRow(
+            title = "弹性笔迹防克隆与纸背透字",
+            subtitle = "每个重复字形微形变 + 墨水正片叠底渗纸 + 纸背微透字",
+            checked = config.inkWarpAndBleed,
+            onCheckedChange = onInkWarpToggle
+        )
+
+        ToggleSettingRow(
+            title = "3D 书页微拱与镜头景深",
+            subtitle = "实拍模式模拟纸张曲面拱起、边角微翘与手机镜头景深",
+            checked = config.pageCurl3D,
+            onCheckedChange = onPageCurlToggle
+        )
+
         AnimatedVisibility(visible = detailsVisible) {
             Column(
                 modifier = Modifier.fillMaxWidth(),
@@ -767,6 +792,44 @@ private fun PhotoRealismPanel(
                 )
             }
         }
+    }
+}
+
+/**
+ * One label + subtitle + [Switch] row used by the photo-realism toggles.
+ *
+ * Keeps every switch in the panel visually identical: title on
+ * `labelLarge`/`onSurface`, hint in `labelSmall`/`onSurfaceVariant`, switch
+ * pinned right.
+ */
+@Composable
+private fun ToggleSettingRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    modifier: Modifier = Modifier,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    Row(
+        modifier = modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange
+        )
     }
 }
 

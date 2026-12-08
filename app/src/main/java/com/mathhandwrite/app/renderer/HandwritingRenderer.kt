@@ -76,7 +76,8 @@ class HandwritingRenderer(private val context: Context) {
         paint.strokeJoin = Paint.Join.ROUND
 
         val lines = buildLines(
-            blocks, paint, textSizePx, contentWidth, lineHeightPx, cjkFallback
+            blocks, paint, textSizePx, contentWidth, lineHeightPx, cjkFallback,
+            underlineHeadings = config.inkWarpAndBleed
         )
 
         val pageBottom = (pageHeight - margin).toFloat()
@@ -85,9 +86,23 @@ class HandwritingRenderer(private val context: Context) {
         val inkBottoms = ArrayList<Float>()
 
         var pageIndex = 0
+
+        // Paper and ink live in two separate buffers.
+        //
+        // Drawing glyphs straight onto the paper canvas is exactly what makes a
+        // page look like a digital overlay: the strokes are stamped on top with
+        // hard vector edges and identical shapes. Keeping ink on its own
+        // transparent ARGB layer instead lets InkRealismEngine warp the whole
+        // layer as one elastic sheet and then multiply it into the fibres, which
+        // is the only way to get "ink absorbed by paper" rather than "text drawn
+        // over paper".
         var bitmap = Bitmap.createBitmap(pageWidth, pageHeight, Bitmap.Config.ARGB_8888)
         var canvas = Canvas(bitmap)
         PaperBackgroundDrawer.drawPaper(canvas, config, lineHeightPx, pageIndex, rng)
+
+        var inkBitmap = Bitmap.createBitmap(pageWidth, pageHeight, Bitmap.Config.ARGB_8888)
+        var inkCanvas = Canvas(inkBitmap)
+
         var cursorY = margin + lineHeightPx * 0.08f
 
         // Lowest y that actually carries ink on the current page. Handed to
@@ -100,13 +115,36 @@ class HandwritingRenderer(private val context: Context) {
         var driftWalk = 0f
         var marginWalk = 0f
 
-        fun newPage() {
+        /**
+         * Merges the current ink layer into the current paper sheet and files
+         * the finished page away.
+         *
+         * The ink layer is recycled in a `finally`: it is an intermediate buffer
+         * nobody outside this method may hold, and at A4/ARGB_8888 it is ~8.7MB,
+         * so letting it survive into the next page would double peak memory for
+         * the whole document.
+         */
+        fun flushPage() {
+            val ink = inkBitmap
+            try {
+                runCatching {
+                    InkRealismEngine.compositeInkOntoPaper(bitmap, ink, config, rng)
+                }
+            } finally {
+                if (!ink.isRecycled) ink.recycle()
+            }
             bitmaps.add(bitmap)
             inkBottoms.add(maxDrawnY)
+        }
+
+        fun newPage() {
+            flushPage()
             pageIndex++
             bitmap = Bitmap.createBitmap(pageWidth, pageHeight, Bitmap.Config.ARGB_8888)
             canvas = Canvas(bitmap)
             PaperBackgroundDrawer.drawPaper(canvas, config, lineHeightPx, pageIndex, rng)
+            inkBitmap = Bitmap.createBitmap(pageWidth, pageHeight, Bitmap.Config.ARGB_8888)
+            inkCanvas = Canvas(inkBitmap)
             cursorY = margin + lineHeightPx * 0.08f
             maxDrawnY = 0f
             driftPhase = rng.nextFloat() * TWO_PI
@@ -138,7 +176,7 @@ class HandwritingRenderer(private val context: Context) {
                     if (cursorY + h > pageBottom) newPage()
                     val ruleCenter = cursorY + h / 2f
                     drawRule(
-                        canvas = canvas,
+                        canvas = inkCanvas,
                         left = margin + line.indent,
                         right = (pageWidth - margin).toFloat(),
                         y = ruleCenter,
@@ -240,12 +278,35 @@ class HandwritingRenderer(private val context: Context) {
                         val atomBaseline =
                             baseline + (drawX - lineStartX) * lineSlope + wristY
                         drawAtom(
-                            canvas, atom, drawX + wristX, atomBaseline,
+                            inkCanvas, atom, drawX + wristX, atomBaseline,
                             paint, config, rng, cjkFallback, inkBoost
                         )
                         drawX += atom.width
                         afterPunctuation =
                             atom.text?.lastOrNull()?.let { it in PUNCTUATION } ?: false
+                    }
+
+                    // --- hand-drawn heading rule ------------------------------
+                    // Real study notes almost never leave a heading floating: the
+                    // writer rests the pen and pulls a quick underline, deliberately
+                    // a hair short and never level. Only for the two big levels, and
+                    // only when the ink-realism pass is on — it belongs to the same
+                    // "a hand made this" language as the glyph warp.
+                    if (line.headingUnderline && line.width > 4f) {
+                        val headingSize = line.atoms.firstOrNull()?.size ?: textSizePx
+                        val underlineY = baseline + headingSize * 0.30f
+                        drawHeadingUnderline(
+                            canvas = inkCanvas,
+                            left = lineStartX + line.width * 0.015f,
+                            right = lineStartX + line.width * 0.985f,
+                            y = underlineY,
+                            textSize = headingSize,
+                            paint = paint,
+                            jitterIntensity = config.jitterIntensity,
+                            rng = rng
+                        )
+                        val underlineBottom = underlineY + headingSize * 0.05f + 2f
+                        if (underlineBottom > maxDrawnY) maxDrawnY = underlineBottom
                     }
 
                     // Ink extent: the baseline plus the descenders, plus a hair
@@ -266,8 +327,10 @@ class HandwritingRenderer(private val context: Context) {
             }
         }
 
-        bitmaps.add(bitmap)
-        inkBottoms.add(maxDrawnY)
+        // Final page: same merge + ink-layer recycle as every page break, so the
+        // ownership rule ("renderer recycles ink, caller owns pages") holds on
+        // every path out of this method.
+        flushPage()
 
         val total = bitmaps.size
         return bitmaps.mapIndexed { index, raw ->
@@ -297,7 +360,8 @@ class HandwritingRenderer(private val context: Context) {
         bodySize: Float,
         contentWidth: Float,
         lineHeightPx: Float,
-        fallbackTypeface: Typeface?
+        fallbackTypeface: Typeface?,
+        underlineHeadings: Boolean
     ): List<Line> {
         val out = ArrayList<Line>()
 
@@ -309,7 +373,16 @@ class HandwritingRenderer(private val context: Context) {
                         block.runs, size, true, paint, contentWidth, fallbackTypeface
                     )
                     if (out.isNotEmpty()) out.add(Line.spacer(lineHeightPx * 0.22f))
+                    val headingStart = out.size
                     out.addAll(wrapAtoms(atoms, contentWidth, 0f, 0f))
+                    // Level 1 and 2 carry a hand-pulled underline; levels 3+
+                    // stay bare, the way a real page of notes is written.
+                    if (underlineHeadings &&
+                        block.level <= HEADING_UNDERLINE_MAX_LEVEL &&
+                        out.size > headingStart
+                    ) {
+                        out[out.size - 1].headingUnderline = true
+                    }
                     out.add(Line.spacer(lineHeightPx * 0.30f))
                 }
 
@@ -786,6 +859,88 @@ class HandwritingRenderer(private val context: Context) {
         paint.alpha = savedAlpha
     }
 
+    /**
+     * A hand-pulled underline beneath a heading.
+     *
+     * [drawRule] draws a structural rule: thick, confident, one clean pass.
+     * A person underlining a heading does something different — a thinner
+     * stroke, pulled slightly short of the text on both ends, that dips and
+     * recovers along its length, and often a second, lighter echo underneath
+     * where the pen came back for a second pass. That echo is what sells it: no
+     * graphics primitive draws two imperfect overlapping lines.
+     */
+    private fun drawHeadingUnderline(
+        canvas: Canvas,
+        left: Float,
+        right: Float,
+        y: Float,
+        textSize: Float,
+        paint: Paint,
+        jitterIntensity: Float,
+        rng: Random
+    ) {
+        if (right - left < 4f) return
+
+        val savedStyle = paint.style
+        val savedStrokeWidth = paint.strokeWidth
+        val savedCap = paint.strokeCap
+        val savedJoin = paint.strokeJoin
+        val savedAlpha = paint.alpha
+
+        paint.style = Paint.Style.STROKE
+        paint.strokeCap = Paint.Cap.ROUND
+        paint.strokeJoin = Paint.Join.ROUND
+        paint.strokeWidth = max(1.1f, textSize * 0.026f)
+
+        val intensity = jitterIntensity.coerceIn(0f, 2f)
+        val amplitude = textSize * 0.035f * intensity
+
+        val mainPath = Path()
+        val segments = 8
+        var prevX = left
+        var prevY = y + (rng.nextFloat() - 0.5f) * amplitude
+        mainPath.moveTo(prevX, prevY)
+
+        var i = 1
+        while (i <= segments) {
+            val t = i / segments.toFloat()
+            val x = left + (right - left) * t
+            val dy = y + (rng.nextFloat() - 0.5f) * 2f * amplitude
+            val midX = (prevX + x) / 2f
+            val midY = (prevY + dy) / 2f
+            mainPath.quadTo(prevX, prevY, midX, midY)
+            prevX = x
+            prevY = dy
+            i++
+        }
+        mainPath.lineTo(right, prevY)
+
+        paint.alpha = 128
+        canvas.drawPath(mainPath, paint)
+
+        // Second, lighter pass a hair lower and slightly short on both ends.
+        val echoDrop = max(1.2f, textSize * 0.022f)
+        val echoLeft = left + (right - left) * 0.06f
+        val echoRight = right - (right - left) * 0.04f
+        val echo = Path()
+        echo.moveTo(echoLeft, y + echoDrop)
+        echo.quadTo(
+            (echoLeft + echoRight) / 2f,
+            y + echoDrop + (rng.nextFloat() - 0.5f) * amplitude * 1.6f,
+            echoRight,
+            y + echoDrop
+        )
+
+        paint.alpha = 62
+        canvas.drawPath(echo, paint)
+
+        paint.style = savedStyle
+        paint.strokeWidth = savedStrokeWidth
+        paint.strokeCap = savedCap
+        paint.strokeJoin = savedJoin
+        paint.alpha = savedAlpha
+    }
+
     // =====================================================================
     // Helpers
     // =====================================================================
@@ -855,7 +1010,12 @@ class HandwritingRenderer(private val context: Context) {
         val descent: Float = 0f,
         val indent: Float = 0f,
         val centered: Boolean = false,
-        val fixedHeight: Float = 0f
+        val fixedHeight: Float = 0f,
+        /**
+         * Set on the last line of a level 1-2 heading: the draw pass then pulls
+         * a hand-made underline under it.
+         */
+        var headingUnderline: Boolean = false
     ) {
         companion object {
             fun spacer(height: Float) = Line(LineKind.SPACER, fixedHeight = height)
@@ -898,6 +1058,9 @@ class HandwritingRenderer(private val context: Context) {
 
         /** Characters that make a writer lift the pen and restart the stroke. */
         const val PUNCTUATION = "。，、；：！？.!?,;:…—\"'”’）】》〉"
+
+        /** Deepest heading level that gets the hand-pulled underline. */
+        const val HEADING_UNDERLINE_MAX_LEVEL = 2
 
         /** One full turn, used to advance the baseline drift phase. */
         const val TWO_PI = 6.2831855f

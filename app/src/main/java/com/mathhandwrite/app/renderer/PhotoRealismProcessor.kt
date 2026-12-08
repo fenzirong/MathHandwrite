@@ -9,14 +9,18 @@ import android.graphics.LinearGradient
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.PorterDuff
+import android.graphics.PorterDuffXfermode
 import android.graphics.RadialGradient
 import android.graphics.RectF
 import android.graphics.Shader
 import com.mathhandwrite.app.model.PhotoFilterPreset
 import com.mathhandwrite.app.model.RenderConfig
+import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.sin
 import kotlin.random.Random
 
 /**
@@ -31,13 +35,19 @@ import kotlin.random.Random
  * Order of operations mirrors how a real photo comes out of a camera:
  *  1. optional auto-crop to the real content extent (a tight, deliberate sheet)
  *  2. substrate — the desk the paper is lying on
- *  3. keystone warp — the paper as a foreshortened trapezoid plus a drop shadow,
- *     an ambient-occlusion contact shadow where it touches the desk, and a
- *     cylindrical page arch clipped to the paper quad
+ *  3. page geometry — the sheet as a foreshortened keystone quad, or, for the
+ *     real-photo presets with [RenderConfig.pageCurl3D] on, a `24x32` curved 3D
+ *     mesh ([Canvas.drawBitmapMesh]) carrying a cylindrical spine arch and a
+ *     lifted outer corner. The drop shadow, the ambient-occlusion contact
+ *     shadow, the arch lighting clip and the specular rim all key off that same
+ *     curved silhouette
  *  4. light — tungsten lamp / window gradients and a lens vignette
  *  5. the photographer — the soft cast shadow of the hand and phone held above
  *     the notebook, plus the specular rim on the lit paper edges
- *  6. sensor — ISO grain, a paper fold, corner wear
+ *  6. sensor — CMOS luminance grain with warm/cool chroma speckles, a paper
+ *     fold, corner wear
+ *  7. optics — the f/1.8 lens depth-of-field falloff on the far top and near
+ *     bottom bands of an angled shot
  *
  * The three real-photo presets ([PhotoFilterPreset.DESK_PHOTO],
  * [PhotoFilterPreset.NATURAL_DAYLIGHT] and [PhotoFilterPreset.NIGHT_STUDY]) get
@@ -123,6 +133,40 @@ object PhotoRealismProcessor {
     private val DESK_NEUTRAL_DARK = 0xFFD3D6DB.toInt()
 
     private val PAGE_CONFIG = Bitmap.Config.ARGB_8888
+
+    // True-3D page mesh ----------------------------------------------------
+    /**
+     * Mesh cells across the sheet. [Canvas.drawBitmapMesh] tiles *cells*, so the
+     * vertex grid it wants is `(PAGE_MESH_W + 1) x (PAGE_MESH_H + 1)` = `25 x 33`
+     * — 825 vertices, 1650 floats, built fresh per render and thrown away with
+     * the frame. A 24x32 grid is fine enough that the spine roll and the corner
+     * lift read as a smooth surface instead of a faceted low-poly sheet.
+     */
+    private const val PAGE_MESH_W = 24
+    private const val PAGE_MESH_H = 32
+    private const val PAGE_MESH_COLS = PAGE_MESH_W + 1
+    private const val PAGE_MESH_ROWS = PAGE_MESH_H + 1
+
+    /** Spine gutter: `u in [0, SPINE_END]` rolls down into the notebook binding. */
+    private const val SPINE_END = 0.22f
+
+    /** Arch crest band: `u in [SPINE_END, ARCH_END]` rises gently toward the lens. */
+    private const val ARCH_END = 0.55f
+
+    // Optical depth of field (f/1.8 phone lens) -----------------------------
+    /** Far top edge: the first 18% of frame height is outside the focal plane. */
+    private const val DOF_TOP_BAND = 0.18f
+
+    /** Near bottom edge: the last 14% of frame height falls off again. */
+    private const val DOF_BOTTOM_BAND = 0.14f
+
+    /** Mask alphas for the soft-focus blend: `0 -> 115` at the frame edge. */
+    private const val DOF_ALPHA_EDGE = 0x73FFFFFF // 115
+    private const val DOF_ALPHA_MID = 0x5CFFFFFF  // 92
+    private const val DOF_ALPHA_LOW = 0x2EFFFFFF  // 46
+
+    /** Alpha-only compositing that applies the depth-of-field mask to the layer. */
+    private val DST_IN = PorterDuffXfermode(PorterDuff.Mode.DST_IN)
 
     // =====================================================================
     // Public API
@@ -255,28 +299,47 @@ object PhotoRealismProcessor {
         paint.alpha = 255
         drawSubstrate(canvas, outWidth, outHeight, preset, lighting, rng, paint)
 
-        // --- 3. paper quad ------------------------------------------------
+        // --- 3. page silhouette -------------------------------------------
         val padX = outWidth * padFraction
         val padY = outHeight * padFraction
         val paperRect = RectF(padX, padY, outWidth - padX, outHeight - padY)
         val corners = keystoneCorners(paperRect, tilt)
 
-        drawPaperShadow(canvas, corners, paperRect, preset, lighting, keystone, paint)
+        // Real notebook paper is not a flat card. On the real-photo presets the
+        // sheet is rebuilt as a curved 24x32 mesh so the spine rolls down into
+        // the binding, the middle arches toward the lens and the free outer
+        // corner floats a few pixels off the desk. Everything that has to touch
+        // the paper — shadow, occlusion, arch light, specular rim — is then
+        // keyed off that curved silhouette instead of the flat quad.
+        val curvedPage = config.pageCurl3D && realPhoto
+        val geom = if (curvedPage) {
+            buildCurvedPageGeometry(
+                corners = corners,
+                sheetWidth = paperRect.width(),
+                sheetHeight = paperRect.height(),
+                tilt = tilt,
+                rng = rng
+            )
+        } else {
+            buildFlatPageGeometry(corners)
+        }
+
+        drawPaperShadow(canvas, geom, preset, lighting, keystone, paint)
 
         // Contact occlusion: the sheet physically rests on the desk, so the
         // shaded bottom/right edges must go darker than the free drop shadow
         // and must hug the edge instead of drifting away from it.
         if (realPhoto) {
-            drawPaperContactOcclusion(canvas, corners, paperRect, preset, lighting, keystone, paint)
+            drawPaperContactOcclusion(canvas, geom, preset, lighting, keystone, paint)
         }
 
-        drawWarpedPaper(canvas, page, corners, keystone, preset, paint)
+        drawWarpedPaper(canvas, page, geom, keystone, preset, paint)
 
         // The open-notebook arch: spine shade on the left, a gentle highlight
         // crest, then a slow dip toward the right edge — the cylindrical curl
         // of a page that is actually bound at the spine.
         if (realPhoto) {
-            drawNotebookPageArch(canvas, corners, preset, lighting, paint)
+            drawNotebookPageArch(canvas, geom, preset, lighting, paint)
         }
 
         // --- 4. light -----------------------------------------------------
@@ -288,9 +351,11 @@ object PhotoRealismProcessor {
             drawOverheadPhoneShadow(canvas, outWidth, outHeight, preset, lighting, paint)
         }
 
-        // Razor-thin paper thickness catching the lamp along the lit edges.
+        // Razor-thin paper thickness catching the lamp along the lit edges,
+        // stroked along the curved perimeter so the rim rides the real
+        // silhouette rather than a straight quad edge.
         if (realPhoto) {
-            drawPaperEdgeSpecularRim(canvas, corners, preset, lighting, paint)
+            drawPaperEdgeSpecularRim(canvas, geom, preset, lighting, paint)
         }
 
         // --- 5. sensor ----------------------------------------------------
@@ -299,6 +364,13 @@ object PhotoRealismProcessor {
             drawPaperCrease(canvas, paperRect, keystone, grain, rng, paint)
         }
         drawCornerWear(canvas, outWidth, outHeight, grain, rng, paint)
+
+        // --- 6. optics ----------------------------------------------------
+        // An angled phone shot has a crisp focal plane through the middle of
+        // the sheet and real optical softness at the far and near edges.
+        if (curvedPage && abs(tilt) >= 0.12f) {
+            applyOpticalDepthOfField(canvas, output, paint)
+        }
 
         return output
     }
@@ -473,18 +545,301 @@ object PhotoRealismProcessor {
         )
     }
 
-    /** Soft, wide, multi-layer shadow so the sheet reads as physically lifted. */
+    // =====================================================================
+    // Curved page geometry (24x32 mesh + curved silhouette)
+    // =====================================================================
+
+    /**
+     * One page's real silhouette in canvas space.
+     *
+     * Carries the [verts] array actually handed to [Canvas.drawBitmapMesh] plus
+     * the four boundary [Path]s and the closed [outline], all derived *from
+     * those very vertices*. The drop shadow, contact occlusion, arch lighting
+     * and specular rim consume `outline` / the edge paths instead of the raw
+     * keystone corners, so every one of them follows the curved 3D silhouette
+     * exactly instead of approximating it with a flat quad.
+     */
+    private class PageGeometry(
+        val verts: FloatArray,
+        val meshCols: Int,
+        val meshRows: Int,
+        val corners: FloatArray,
+        val outline: Path,
+        val topEdge: Path,
+        val rightEdge: Path,
+        val bottomEdge: Path,
+        val leftEdge: Path,
+        val bounds: RectF,
+        val curved: Boolean,
+        val bottomRightX: Float,
+        val bottomRightY: Float
+    )
+
+    /**
+     * Flat fallback geometry: a `1 x 1` mesh whose four vertices *are* the
+     * keystone corners. The silhouette and the drawn sheet are then guaranteed
+     * to be the same shape, so the shadow / occlusion / rim passes stay correct
+     * on the [RenderConfig.pageCurl3D] == false path.
+     */
+    private fun buildFlatPageGeometry(corners: FloatArray): PageGeometry {
+        val verts = floatArrayOf(
+            corners[0], corners[1], // row 0, col 0 -> top-left
+            corners[2], corners[3], // row 0, col 1 -> top-right
+            corners[6], corners[7], // row 1, col 0 -> bottom-left
+            corners[4], corners[5]  // row 1, col 1 -> bottom-right
+        )
+        return assemblePageGeometry(verts, 2, 2, corners, curved = false)
+    }
+
+    /**
+     * Builds the true 3D page surface: a `24 x 32` vertex grid (25 x 33 = 825
+     * vertices) sampled over normalized page coordinates `(u, v) in [0..1]²`.
+     *
+     * Every vertex goes through three stages:
+     *
+     * 1. **Perspective interpolation** — a square-to-quad homography maps the
+     *    unit square onto the four tilted keystone corners, so the sheet is a
+     *    true perspective quadrilateral, not a bilinear smear of one. Bilinear
+     *    would put the diagonal edges in the wrong place; the projective
+     *    division puts them exactly where a lens puts them.
+     * 2. **Cylindrical spine arch** — the bound edge cannot lie flat. Along
+     *    `u in [0, 0.22]` the surface rolls down into the binding
+     *    (`zSpine = -sin((1 - u/0.22) * PI/2)`, full depth at the gutter,
+     *    zero at the crest), which pushes those vertices *down* the frame and
+     *    foreshortens X toward the fold; along `u in [0.22, 0.55]` it arches
+     *    gently *up* toward the camera and spreads very slightly.
+     * 3. **Free corner lift** — near `(u -> 1, v -> 1)` the paper corner is not
+     *    welded to the desk; it lifts `3..8px * (0.4 + |tilt|)` upward and
+     *    inward with a smoothstep falloff, so the sheet never reads as a
+     *    dead-flat rectangle.
+     */
+    private fun buildCurvedPageGeometry(
+        corners: FloatArray,
+        sheetWidth: Float,
+        sheetHeight: Float,
+        tilt: Float,
+        rng: Random
+    ): PageGeometry {
+        val tiltAbs = abs(tilt).coerceIn(0f, 1f)
+
+        // A corner that has been handled and riffled never sits dead flat: it
+        // always lifts a couple of millimetres. Randomized per render so two
+        // exports of the same page are not carbon copies, then scaled by how
+        // low the camera is looking across the paper.
+        val curlSeed = 0.15f + rng.nextFloat() * 0.85f
+        val curlAmp = (3f + 5f * curlSeed) * (0.4f + tiltAbs)
+
+        // Cylinder depths as fractions of sheet length, so the deformation is
+        // independent of export resolution.
+        val curvature = 0.55f + tiltAbs * 0.85f
+        val spineDrop = sheetHeight * 0.018f * curvature
+        val spineSqueeze = sheetWidth * 0.013f * curvature
+        val archLift = sheetHeight * 0.011f * (0.60f + tiltAbs * 0.70f)
+        val archSpread = sheetWidth * 0.0038f * (0.60f + tiltAbs * 0.70f)
+
+        val h = squareToQuadHomography(corners)
+        val verts = FloatArray(PAGE_MESH_COLS * PAGE_MESH_ROWS * 2)
+
+        var index = 0
+        for (row in 0 until PAGE_MESH_ROWS) {
+            val v = row.toFloat() / PAGE_MESH_H
+            // The corner lift only depends on v, so hoist its falloff outward.
+            val vCurl = smoothStep(0.55f, 1f, v)
+
+            for (col in 0 until PAGE_MESH_COLS) {
+                val u = col.toFloat() / PAGE_MESH_W
+
+                // --- 1. projective interpolation of the keystone quad ------
+                var den = h[6] * u + h[7] * v + 1f
+                if (abs(den) < 1e-5f) den = 1e-5f
+                var x = (h[0] * u + h[1] * v + h[2]) / den
+                var y = (h[3] * u + h[4] * v + h[5]) / den
+
+                // --- 2a. spine gutter: roll down into the binding ----------
+                if (u < SPINE_END) {
+                    val t = u / SPINE_END
+                    // -1 fully rolled into the gutter, 0 out at the crest.
+                    val zSpine = -sin((1f - t) * (PI.toFloat() / 2f))
+                    y += -zSpine * spineDrop
+                    x -= -zSpine * spineSqueeze * t
+                } else if (u < ARCH_END) {
+                    // --- 2b. arch crest: paper lifts toward the lens -------
+                    val t = (u - SPINE_END) / (ARCH_END - SPINE_END)
+                    val arch = sin(t * PI.toFloat())
+                    y -= arch * archLift
+                    // A surface rising toward the camera spreads very slightly.
+                    x += arch * archSpread * ((t - 0.5f) * 2f)
+                }
+
+                // --- 3. free outer bottom-right corner lift ---------------
+                if (vCurl > 0f) {
+                    val curlWeight = smoothStep(0.62f, 1f, u) * vCurl
+                    if (curlWeight > 0f) {
+                        y -= curlWeight * curlAmp          // lifts off the desk
+                        x -= curlWeight * curlAmp * 0.55f  // and curls inward
+                    }
+                }
+
+                verts[index++] = x
+                verts[index++] = y
+            }
+        }
+
+        return assemblePageGeometry(verts, PAGE_MESH_COLS, PAGE_MESH_ROWS, corners, curved = true)
+    }
+
+    /**
+     * Walks the vertex grid once to derive the curved perimeter and its four
+     * edges. The perimeter is traced from the *deformed* vertices, which is the
+     * whole point: that is what makes the shadow, occlusion band and specular
+     * rim hug the real 3D silhouette of the page.
+     */
+    private fun assemblePageGeometry(
+        verts: FloatArray,
+        cols: Int,
+        rows: Int,
+        corners: FloatArray,
+        curved: Boolean
+    ): PageGeometry {
+        fun vx(col: Int, row: Int): Float = verts[(row * cols + col) * 2]
+        fun vy(col: Int, row: Int): Float = verts[(row * cols + col) * 2 + 1]
+
+        var minX = Float.MAX_VALUE
+        var minY = Float.MAX_VALUE
+        var maxX = -Float.MAX_VALUE
+        var maxY = -Float.MAX_VALUE
+        var i = 0
+        while (i < cols * rows * 2) {
+            val x = verts[i]
+            val y = verts[i + 1]
+            if (x < minX) minX = x
+            if (x > maxX) maxX = x
+            if (y < minY) minY = y
+            if (y > maxY) maxY = y
+            i += 2
+        }
+
+        // v = 0 edge, left to right: the far (top) cut edge.
+        val topEdge = Path()
+        topEdge.moveTo(vx(0, 0), vy(0, 0))
+        for (col in 1 until cols) topEdge.lineTo(vx(col, 0), vy(col, 0))
+
+        // u = 1 edge, top to bottom: the free right edge.
+        val rightEdge = Path()
+        rightEdge.moveTo(vx(cols - 1, 0), vy(cols - 1, 0))
+        for (row in 1 until rows) rightEdge.lineTo(vx(cols - 1, row), vy(cols - 1, row))
+
+        // v = 1 edge: the near (bottom) edge that touches the desk.
+        val bottomEdge = Path()
+        bottomEdge.moveTo(vx(0, rows - 1), vy(0, rows - 1))
+        for (col in 1 until cols) bottomEdge.lineTo(vx(col, rows - 1), vy(col, rows - 1))
+
+        // u = 0 edge: the bound edge at the spine.
+        val leftEdge = Path()
+        leftEdge.moveTo(vx(0, 0), vy(0, 0))
+        for (row in 1 until rows) leftEdge.lineTo(vx(0, row), vy(0, row))
+
+        // Closed perimeter, clockwise from top-left, following the mesh border.
+        val outline = Path()
+        outline.moveTo(vx(0, 0), vy(0, 0))
+        for (col in 1 until cols) outline.lineTo(vx(col, 0), vy(col, 0))
+        for (row in 1 until rows) outline.lineTo(vx(cols - 1, row), vy(cols - 1, row))
+        for (col in cols - 2 downTo 0) outline.lineTo(vx(col, rows - 1), vy(col, rows - 1))
+        for (row in rows - 2 downTo 1) outline.lineTo(vx(0, row), vy(0, row))
+        outline.close()
+
+        return PageGeometry(
+            verts = verts,
+            meshCols = cols,
+            meshRows = rows,
+            corners = corners,
+            outline = outline,
+            topEdge = topEdge,
+            rightEdge = rightEdge,
+            bottomEdge = bottomEdge,
+            leftEdge = leftEdge,
+            bounds = RectF(minX, minY, maxX, maxY),
+            curved = curved,
+            bottomRightX = vx(cols - 1, rows - 1),
+            bottomRightY = vy(cols - 1, rows - 1)
+        )
+    }
+
+    /**
+     * Square-to-quad projective transform (Heckbert's closed form).
+     *
+     * Maps `(0,0) -> q0`, `(1,0) -> q1`, `(1,1) -> q2`, `(0,1) -> q3` — which is
+     * exactly TL, TR, BR, BL of [keystoneCorners]. Returns
+     * `[a, b, c, d, e, f, g, h]` for
+     * `x = (a·u + b·v + c) / (g·u + h·v + 1)` and the same in `d..f` for `y`.
+     * A pure keystone (no opposite-edge skew) degenerates to the affine case,
+     * which the `sx`/`sy` guard handles by leaving `g = h = 0`.
+     */
+    private fun squareToQuadHomography(q: FloatArray): FloatArray {
+        val x0 = q[0]
+        val y0 = q[1]
+        val x1 = q[2]
+        val y1 = q[3]
+        val x2 = q[4]
+        val y2 = q[5]
+        val x3 = q[6]
+        val y3 = q[7]
+
+        // Opposite-edge skew terms: both zero means the quad is a parallelogram
+        // and the mapping is affine.
+        val sx = x0 - x1 + x2 - x3
+        val sy = y0 - y1 + y2 - y3
+
+        var g = 0f
+        var hh = 0f
+        if (abs(sx) > 1e-4f || abs(sy) > 1e-4f) {
+            val dx1 = x1 - x2
+            val dx2 = x3 - x2
+            val dy1 = y1 - y2
+            val dy2 = y3 - y2
+            val det = dx1 * dy2 - dx2 * dy1
+            if (abs(det) > 1e-6f) {
+                g = (sx * dy2 - dx2 * sy) / det
+                hh = (dx1 * sy - sx * dy1) / det
+            }
+        }
+
+        val a = x1 - x0 + g * x1
+        val b = x3 - x0 + hh * x3
+        val c = x0
+        val d = y1 - y0 + g * y1
+        val e = y3 - y0 + hh * y3
+        val f = y0
+
+        return floatArrayOf(a, b, c, d, e, f, g, hh)
+    }
+
+    /** Hermite smoothstep on `[edge0, edge1]`, clamped to 0..1. */
+    private fun smoothStep(edge0: Float, edge1: Float, value: Float): Float {
+        if (edge1 <= edge0) return if (value >= edge1) 1f else 0f
+        val t = ((value - edge0) / (edge1 - edge0)).coerceIn(0f, 1f)
+        return t * t * (3f - 2f * t)
+    }
+
+    /**
+     * Soft, wide, multi-layer shadow so the sheet reads as physically lifted.
+     *
+     * The penumbra is the page [PageGeometry.outline] itself, scaled and
+     * translated outward — never a straight quad — so on the curved mesh path
+     * the shadow follows the spine groove and the lifted corner instead of
+     * poking out from under a flat rectangle.
+     */
     private fun drawPaperShadow(
         canvas: Canvas,
-        corners: FloatArray,
-        paperRect: RectF,
+        geom: PageGeometry,
         preset: PhotoFilterPreset,
         lighting: Float,
         keystone: Float,
         paint: Paint
     ) {
-        val spread = paperRect.width() * 0.028f + keystone * paperRect.width() * 0.030f
-        val lift = paperRect.height() * 0.012f + keystone * paperRect.height() * 0.020f
+        val rect = geom.bounds
+        val spread = rect.width() * 0.028f + keystone * rect.width() * 0.030f
+        val lift = rect.height() * 0.012f + keystone * rect.height() * 0.020f
 
         // A wood desk casts a warmer, denser shadow than a neutral scanner bed;
         // a single-lamp night desk casts the densest, warmest one of all.
@@ -497,12 +852,7 @@ object PhotoRealismProcessor {
         }
         val baseAlpha = ((58f + lighting * 74f) * warmth).toInt().coerceIn(0, 190)
 
-        val poly = Path()
-        poly.moveTo(corners[0], corners[1])
-        poly.lineTo(corners[2], corners[3])
-        poly.lineTo(corners[4], corners[5])
-        poly.lineTo(corners[6], corners[7])
-        poly.close()
+        val poly = geom.outline
 
         paint.style = Paint.Style.FILL
         paint.shader = null
@@ -520,10 +870,10 @@ object PhotoRealismProcessor {
             canvas.save()
             canvas.translate(dx, dy)
             canvas.scale(
-                1f + grow / max(paperRect.width(), 1f),
-                1f + grow / max(paperRect.height(), 1f),
-                paperRect.centerX(),
-                paperRect.centerY()
+                1f + grow / max(rect.width(), 1f),
+                1f + grow / max(rect.height(), 1f),
+                rect.centerX(),
+                rect.centerY()
             )
             canvas.drawPath(poly, paint)
             canvas.restore()
@@ -532,20 +882,33 @@ object PhotoRealismProcessor {
         paint.alpha = 255
     }
 
+
+    /**
+     * Lays the rendered sheet onto the desk.
+     *
+     * Two paths:
+     * - **curved** (`config.pageCurl3D && realPhoto`): [Canvas.drawBitmapMesh]
+     *   with the 24x32 grid from [buildCurvedPageGeometry], so the paper itself
+     *   carries the spine roll, the arch and the lifted corner.
+     * - **flat fallback**: the original 4-corner [Matrix.setPolyToPoly] quad,
+     *   untouched, for `pageCurl3D == false` and the non-photo presets.
+     *
+     * `drawBitmapMesh` is not dependable about `Paint.colorFilter` across Skia
+     * versions, so on the mesh path the preset white balance is baked into one
+     * scratch page-sized bitmap instead of being handed to the paint. That
+     * scratch copy is recycled before returning — the caller's `page` is only
+     * ever read.
+     */
     private fun drawWarpedPaper(
         canvas: Canvas,
         page: Bitmap,
-        corners: FloatArray,
+        geom: PageGeometry,
         keystone: Float,
         preset: PhotoFilterPreset,
         paint: Paint
     ) {
         val w = page.width.toFloat()
         val h = page.height.toFloat()
-
-        val src = floatArrayOf(0f, 0f, w, 0f, w, h, 0f, h)
-        val matrix = Matrix()
-        val mapped = matrix.setPolyToPoly(src, 0, corners, 0, 4)
 
         paint.style = Paint.Style.FILL
         paint.shader = null
@@ -558,7 +921,7 @@ object PhotoRealismProcessor {
         // on the desk. A flatbed bleaches and hardens the sheet; a 2700K desk
         // lamp pushes the whole page warm, so red/green lift a touch and blue
         // comes down gently instead of turning the paper orange.
-        paint.colorFilter = when (preset) {
+        val whiteBalance = when (preset) {
             PhotoFilterPreset.SCAN_ENHANCED -> SCAN_FILTER
             PhotoFilterPreset.NIGHT_STUDY -> NIGHT_TUNGSTEN_FILTER
             PhotoFilterPreset.DESK_PHOTO -> null
@@ -566,32 +929,59 @@ object PhotoRealismProcessor {
             PhotoFilterPreset.NONE -> null
         }
 
-        if (!mapped) {
-            // Degenerate quad: fall back to an axis-aligned paste.
-            val fallback = RectF(corners[0], corners[1], corners[4], corners[5])
-            canvas.drawBitmap(page, null, fallback, paint)
+        if (geom.curved) {
+            var baked: Bitmap? = null
+            try {
+                if (whiteBalance != null) {
+                    val scratch = Bitmap.createBitmap(page.width, page.height, PAGE_CONFIG)
+                    val scratchCanvas = Canvas(scratch)
+                    val scratchPaint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.DITHER_FLAG)
+                    scratchPaint.colorFilter = whiteBalance
+                    scratchCanvas.drawBitmap(page, 0f, 0f, scratchPaint)
+                    baked = scratch
+                }
+                paint.colorFilter = null
+                val meshSource = baked ?: page
+                canvas.drawBitmapMesh(
+                    meshSource,
+                    geom.meshCols - 1,
+                    geom.meshRows - 1,
+                    geom.verts,
+                    0,
+                    null,
+                    0,
+                    paint
+                )
+            } finally {
+                if (baked != null && !baked.isRecycled) baked.recycle()
+            }
+        } else {
+            paint.colorFilter = whiteBalance
+            val src = floatArrayOf(0f, 0f, w, 0f, w, h, 0f, h)
+            val matrix = Matrix()
+            val mapped = matrix.setPolyToPoly(src, 0, geom.corners, 0, 4)
+
+            if (!mapped) {
+                // Degenerate quad: fall back to an axis-aligned paste.
+                val c = geom.corners
+                val fallback = RectF(c[0], c[1], c[4], c[5])
+                canvas.drawBitmap(page, null, fallback, paint)
+                paint.colorFilter = null
+                return
+            }
+
+            canvas.drawBitmap(page, matrix, paint)
             paint.colorFilter = null
-            return
         }
 
-        canvas.drawBitmap(page, matrix, paint)
-        paint.colorFilter = null
-
         // Cylindrical shading across the sheet: the leading edge catches light,
-        // the trailing edge falls into shade. Clipped to the paper quad so the
-        // desk keeps its own lighting.
+        // the trailing edge falls into shade. Clipped to the curved paper
+        // silhouette so the desk keeps its own lighting.
         if (keystone >= 0.01f) {
-            val paper = Path()
-            paper.moveTo(corners[0], corners[1])
-            paper.lineTo(corners[2], corners[3])
-            paper.lineTo(corners[4], corners[5])
-            paper.lineTo(corners[6], corners[7])
-            paper.close()
-
             canvas.save()
-            canvas.clipPath(paper)
+            canvas.clipPath(geom.outline)
             paint.shader = LinearGradient(
-                0f, corners[1], 0f, corners[7],
+                0f, geom.bounds.top, 0f, geom.bounds.bottom,
                 intArrayOf(
                     scaleAlpha(0x16FFFFFF, keystone),
                     0x00000000,
@@ -813,24 +1203,16 @@ object PhotoRealismProcessor {
     // Next-level camera realism (real-photo presets only)
     // =====================================================================
 
-    /** Closed four-corner path for the paper quad, clockwise from top-left. */
-    private fun paperQuadPath(corners: FloatArray): Path {
-        val quad = Path()
-        quad.moveTo(corners[0], corners[1])
-        quad.lineTo(corners[2], corners[3])
-        quad.lineTo(corners[4], corners[5])
-        quad.lineTo(corners[6], corners[7])
-        quad.close()
-        return quad
-    }
-
     /**
      * 1. Open-notebook page arch / cylindrical curl shading.
      *
      * A real page in a bound notebook does not lie flat: it climbs out of the
      * spine, arches across the middle and settles back down toward the outer
      * edge. That is a *horizontal* lighting variation, so it is painted as one
-     * multi-stop [LinearGradient] clipped to the paper quad:
+     * multi-stop [LinearGradient] clipped to the page silhouette
+     * ([PageGeometry.outline]) — the curved mesh perimeter when the 3D path is
+     * active, so the shaded arch lands on the actual rolled surface instead of
+     * spilling past a flat quad:
      *
      * - `0 .. 10%` - the spine gully: soft, narrow, densest right at the binding
      * - `22 .. 38%` - the highlight crest where the arch faces the lamp
@@ -843,15 +1225,16 @@ object PhotoRealismProcessor {
      */
     private fun drawNotebookPageArch(
         canvas: Canvas,
-        corners: FloatArray,
+        geom: PageGeometry,
         preset: PhotoFilterPreset,
         lighting: Float,
         paint: Paint
     ) {
-        val left = min(min(corners[0], corners[2]), min(corners[4], corners[6]))
-        val right = max(max(corners[0], corners[2]), max(corners[4], corners[6]))
-        val top = min(min(corners[1], corners[3]), min(corners[5], corners[7]))
-        val bottom = max(max(corners[1], corners[3]), max(corners[5], corners[7]))
+        val rect = geom.bounds
+        val left = rect.left
+        val right = rect.right
+        val top = rect.top
+        val bottom = rect.bottom
         if (right - left < 16f || bottom - top < 16f) return
 
         val strength = (0.30f + lighting * 0.70f).coerceIn(0f, 1f)
@@ -875,7 +1258,7 @@ object PhotoRealismProcessor {
         }
 
         canvas.save()
-        canvas.clipPath(paperQuadPath(corners))
+        canvas.clipPath(geom.outline)
 
         paint.style = Paint.Style.FILL
         paint.shader = LinearGradient(
@@ -1022,11 +1405,14 @@ object PhotoRealismProcessor {
      * Three stroke passes with growing width and falling alpha approximate the
      * blur of an occluded contact region, all offset outward from the bottom and
      * right edges and drawn *before* the paper so the inner half hides under it.
+     *
+     * Both edges are the *curved* [PageGeometry] boundary sub-paths, so the
+     * contact line dips into the spine groove and rides up over the lifted
+     * outer corner exactly where the mesh put the paper.
      */
     private fun drawPaperContactOcclusion(
         canvas: Canvas,
-        corners: FloatArray,
-        paperRect: RectF,
+        geom: PageGeometry,
         preset: PhotoFilterPreset,
         lighting: Float,
         keystone: Float,
@@ -1045,7 +1431,7 @@ object PhotoRealismProcessor {
 
         // How far the paper is assumed to sit off the desk: a strong keystone
         // means the camera is low and near, so the contact band is wider.
-        val offsetUnit = paperRect.width() * (0.004f + keystone * 0.012f)
+        val offsetUnit = geom.bounds.width() * (0.004f + keystone * 0.012f)
 
         paint.style = Paint.Style.STROKE
         paint.strokeJoin = Paint.Join.ROUND
@@ -1062,29 +1448,30 @@ object PhotoRealismProcessor {
                 .toInt().coerceIn(0, 255)
 
             // Bottom edge: the heaviest contact, offset almost straight down.
-            val bottomEdge = Path()
-            bottomEdge.moveTo(corners[4] + offset * 0.45f, corners[5] + offset)
-            bottomEdge.lineTo(corners[6] + offset * 0.45f, corners[7] + offset)
-            canvas.drawPath(bottomEdge, paint)
+            canvas.save()
+            canvas.translate(offset * 0.45f, offset)
+            canvas.drawPath(geom.bottomEdge, paint)
+            canvas.restore()
 
             // Right edge: offset outward, a little lighter than the bottom.
-            val rightEdge = Path()
-            rightEdge.moveTo(corners[2] + offset, corners[3] + offset * 0.45f)
-            rightEdge.lineTo(corners[4] + offset, corners[5] + offset * 0.45f)
-            canvas.drawPath(rightEdge, paint)
+            canvas.save()
+            canvas.translate(offset, offset * 0.45f)
+            canvas.drawPath(geom.rightEdge, paint)
+            canvas.restore()
         }
 
-        // A denser pool right at the bottom-right corner, where the lifted
+        // A denser pool right at the true bottom-right corner — the vertex the
+        // mesh actually curled, not the flat quad corner — where the lifted
         // corner lets more occlusion through.
         paint.style = Paint.Style.FILL
         val poolRadius = offsetUnit * 5.5f + 1f
         paint.shader = RadialGradient(
-            corners[4], corners[5], poolRadius,
+            geom.bottomRightX, geom.bottomRightY, poolRadius,
             scaleAlpha(tint, 0.34f * strength),
             0x00000000,
             Shader.TileMode.CLAMP
         )
-        canvas.drawCircle(corners[4], corners[5], poolRadius, paint)
+        canvas.drawCircle(geom.bottomRightX, geom.bottomRightY, poolRadius, paint)
         paint.shader = null
 
         paint.style = Paint.Style.FILL
@@ -1102,10 +1489,14 @@ object PhotoRealismProcessor {
      * The shaded bottom/right edges get the opposite treatment — a sub-pixel
      * dark line standing in for the shadowed cut edge — which pairs with the
      * occlusion pass into a believable bevel.
+     *
+     * All four edges are stroked along the curved [PageGeometry] boundary, so
+     * the rim travels the exact 3D silhouette of the page (down the spine roll,
+     * up over the arch, around the lifted corner) rather than a straight quad.
      */
     private fun drawPaperEdgeSpecularRim(
         canvas: Canvas,
-        corners: FloatArray,
+        geom: PageGeometry,
         preset: PhotoFilterPreset,
         lighting: Float,
         paint: Paint
@@ -1132,31 +1523,19 @@ object PhotoRealismProcessor {
         paint.color = rim
         paint.strokeWidth = 1.2f
         paint.alpha = (150f * strength + 40f).toInt().coerceIn(0, 255)
-        val topEdge = Path()
-        topEdge.moveTo(corners[0], corners[1])
-        topEdge.lineTo(corners[2], corners[3])
-        canvas.drawPath(topEdge, paint)
+        canvas.drawPath(geom.topEdge, paint)
 
         // Lit left edge: same light, a slightly wider grazing angle.
         paint.alpha = (110f * strength + 30f).toInt().coerceIn(0, 255)
-        val leftEdge = Path()
-        leftEdge.moveTo(corners[0], corners[1])
-        leftEdge.lineTo(corners[6], corners[7])
-        canvas.drawPath(leftEdge, paint)
+        canvas.drawPath(geom.leftEdge, paint)
 
         // Shaded bottom/right: a dark hairline instead of a highlight, which is
         // what an unlit cut edge looks like against a lit surface.
         paint.color = 0xFF33291E.toInt()
         paint.strokeWidth = 1.0f
         paint.alpha = (70f * strength + 18f).toInt().coerceIn(0, 255)
-        val bottomEdge = Path()
-        bottomEdge.moveTo(corners[4], corners[5])
-        bottomEdge.lineTo(corners[6], corners[7])
-        val rightEdge = Path()
-        rightEdge.moveTo(corners[2], corners[3])
-        rightEdge.lineTo(corners[4], corners[5])
-        canvas.drawPath(bottomEdge, paint)
-        canvas.drawPath(rightEdge, paint)
+        canvas.drawPath(geom.bottomEdge, paint)
+        canvas.drawPath(geom.rightEdge, paint)
 
         paint.alpha = 255
         paint.style = Paint.Style.FILL
@@ -1170,6 +1549,19 @@ object PhotoRealismProcessor {
      * Deterministic ISO speckle. Dots are painted as tiny 1–2px rects; at
      * 1800–4500 of them this is orders of magnitude cheaper than a per-pixel
      * loop and reads identically at viewing size.
+     *
+     * Real CMOS sensors produce two different noises and both are needed for a
+     * convincing photo:
+     *
+     * - **Luminance grain** (white + near-black speckle) — present on every
+     *   preset, this is the photon shot noise the eye reads as "grain".
+     * - **Chroma speckle** — tiny reddish-amber and blue-violet dots, only on
+     *   the three real-photo presets and at low alpha. Colour noise is worst
+     *   where the signal is weakest, so dots are accepted with a probability
+     *   proportional to how dark that part of the frame is: the key light comes
+     *   from the upper-left, so the lower-right corner collects noticeably more
+     *   of them. [PhotoFilterPreset.NIGHT_STUDY] pushes the sensor hardest and
+     *   gets roughly 1.7x the chroma density, plus rare magenta blotches.
      */
     private fun drawSensorGrain(
         canvas: Canvas,
@@ -1222,6 +1614,186 @@ object PhotoRealismProcessor {
             canvas.drawRect(x, y, x + s, y + s, paint)
         }
 
+        // --- Chroma noise: the colour half of the CMOS signature ----------
+        // Only real photographs get it; a flat scan and a clean export have no
+        // sensor to speak of.
+        val chromaBoost = when (preset) {
+            PhotoFilterPreset.NIGHT_STUDY -> 1.70f
+            PhotoFilterPreset.DESK_PHOTO -> 1.00f
+            PhotoFilterPreset.NATURAL_DAYLIGHT -> 0.72f
+            PhotoFilterPreset.SCAN_ENHANCED -> 0f
+            PhotoFilterPreset.NONE -> 0f
+        }
+
+        if (chromaBoost > 0f) {
+            val dots = (240f + grain * 760f * chromaBoost).toInt().coerceIn(90, 1600)
+
+            // Reddish-amber and blue-violet: the two axes a Bayer demosaic gets
+            // wrong first when the signal runs out.
+            val warmChroma = 0xFFC2682C.toInt()
+            val coolChroma = 0xFF3B3488.toInt()
+            val magentaChroma = 0xFF8E3157.toInt()
+
+            for (i in 0 until dots) {
+                val x = rng.nextFloat() * w
+                val y = rng.nextFloat() * h
+                val nx = x / w
+                val ny = y / h
+
+                // Luminance proxy for this point: the lamp sits upper-left, so
+                // bright is up-left and dark is down-right. No pixel reads —
+                // the composition's own light rig is already known.
+                val lit = (1f - nx) * 0.45f + (1f - ny) * 0.55f
+                val shadowWeight = (0.20f + 0.80f * (1f - lit)).coerceIn(0f, 1f)
+
+                // Reject in bright areas: colour noise hides in the shadows.
+                if (rng.nextFloat() > shadowWeight) continue
+
+                val roll = rng.nextFloat()
+                paint.color = when {
+                    roll < 0.48f -> warmChroma
+                    roll < 0.90f -> coolChroma
+                    preset == PhotoFilterPreset.NIGHT_STUDY -> magentaChroma
+                    else -> warmChroma
+                }
+
+                // Deliberately faint: at alpha ~10-40 these read as sensor noise
+                // at 100% zoom and vanish into clean paper at fit-to-screen.
+                paint.alpha = ((8f + grain * 18f) * chromaBoost * (0.55f + 0.45f * shadowWeight))
+                    .toInt().coerceIn(0, 60)
+
+                val s = if (rng.nextFloat() < 0.86f) 1f else 2f
+                canvas.drawRect(x, y, x + s, y + s, paint)
+            }
+        }
+
+        paint.alpha = 255
+    }
+
+    // =====================================================================
+    // Optical depth of field (phone lens, f/1.8)
+    // =====================================================================
+
+    /**
+     * Real smartphone depth of field.
+     *
+     * A phone is focused on the middle of the sheet. With a wide f/1.8 lens held
+     * at an angle, the far top edge of the paper and the near bottom edge both
+     * sit outside the focal plane and go slightly soft, while the centre stays
+     * razor sharp. That asymmetry is one of the strongest "this is a photo, not
+     * a render" cues, and no amount of grain fakes it.
+     *
+     * The blur itself is a `1/3` bilinear downscale followed by an upscale —
+     * two `createScaledBitmap` calls, well under 10ms for a full A4 frame on
+     * CPU, no RenderScript, no stack blur, no per-pixel loop. The soft copy is
+     * then composited back through a vertical alpha mask so only the far top
+     * 18% and near bottom 14% of frame are affected.
+     *
+     * Both temporary bitmaps are recycled before returning, and [composed] is
+     * only ever read — the canvas it owns is what gets written.
+     */
+    private fun applyOpticalDepthOfField(
+        canvas: Canvas,
+        composed: Bitmap,
+        paint: Paint
+    ) {
+        val width = composed.width
+        val height = composed.height
+        if (width < 48 || height < 48) return
+
+        val smallWidth = max(1, width / 3)
+        val smallHeight = max(1, height / 3)
+
+        // Downscale then upscale: the bilinear round trip *is* the blur.
+        val small = Bitmap.createScaledBitmap(composed, smallWidth, smallHeight, true)
+        var softOrNull: Bitmap? = null
+        try {
+            val soft = Bitmap.createScaledBitmap(small, width, height, true)
+            softOrNull = soft
+
+            blendSoftFocusBand(
+                canvas = canvas,
+                soft = soft,
+                width = width,
+                height = height,
+                bandTop = 0f,
+                bandBottom = height * DOF_TOP_BAND,
+                farEdge = true,
+                paint = paint
+            )
+            blendSoftFocusBand(
+                canvas = canvas,
+                soft = soft,
+                width = width,
+                height = height,
+                bandTop = height * (1f - DOF_BOTTOM_BAND),
+                bandBottom = height.toFloat(),
+                farEdge = false,
+                paint = paint
+            )
+        } finally {
+            if (!small.isRecycled) small.recycle()
+            val soft = softOrNull
+            if (soft != null && soft !== small && soft !== composed && !soft.isRecycled) {
+                soft.recycle()
+            }
+        }
+    }
+
+    /**
+     * Composites [soft] into one horizontal band of [canvas] through a smooth
+     * vertical alpha mask that ramps `0 -> 115`, strongest at the frame edge and
+     * completely gone by the edge of the sharp focal plane.
+     *
+     * The mask is a [PorterDuff.Mode.DST_IN] gradient inside a saved layer, which
+     * gives per-pixel alpha falloff with a single `drawRect` — no mask bitmap, no
+     * allocation.
+     */
+    private fun blendSoftFocusBand(
+        canvas: Canvas,
+        soft: Bitmap,
+        width: Int,
+        height: Int,
+        bandTop: Float,
+        bandBottom: Float,
+        farEdge: Boolean,
+        paint: Paint
+    ) {
+        if (bandBottom - bandTop <= 0.5f) return
+        val w = width.toFloat()
+        val h = height.toFloat()
+
+        canvas.save()
+        canvas.clipRect(0f, bandTop, w, bandBottom)
+        canvas.saveLayer(0f, bandTop, w, bandBottom, null)
+
+        paint.style = Paint.Style.FILL
+        paint.shader = null
+        paint.colorFilter = null
+        paint.isFilterBitmap = true
+        paint.isAntiAlias = true
+        paint.alpha = 255
+        canvas.drawBitmap(soft, null, RectF(0f, 0f, w, h), paint)
+
+        // Lens defocus falloff. `0 -> 115` alpha, densely packed near the frame
+        // edge and feathering out well before the sharp middle of the sheet.
+        paint.xfermode = DST_IN
+        paint.shader = LinearGradient(
+            0f, bandTop, 0f, bandBottom,
+            if (farEdge) {
+                intArrayOf(DOF_ALPHA_EDGE, DOF_ALPHA_MID, DOF_ALPHA_LOW, 0x00FFFFFF)
+            } else {
+                intArrayOf(0x00FFFFFF, DOF_ALPHA_LOW, DOF_ALPHA_MID, DOF_ALPHA_EDGE)
+            },
+            floatArrayOf(0f, 0.30f, 0.62f, 1f),
+            Shader.TileMode.CLAMP
+        )
+        canvas.drawRect(0f, bandTop, w, bandBottom, paint)
+        paint.shader = null
+        paint.xfermode = null
+
+        canvas.restore()
+        canvas.restore()
         paint.alpha = 255
     }
 

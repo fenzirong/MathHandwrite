@@ -75,6 +75,8 @@ data class RenderConfig(
     val lineSpacingMultiplier: Float = 1.65f,
     val jitterIntensity: Float = 0.65f,
     val paperTextureEnabled: Boolean = true,
+    val inkWarpAndBleed: Boolean = true,
+    val pageCurl3D: Boolean = true,
     val photoFilterPreset: PhotoFilterPreset = PhotoFilterPreset.NONE,
     val perspectiveTilt: Float = 0f,
     val shadowLighting: Float = 0.45f,

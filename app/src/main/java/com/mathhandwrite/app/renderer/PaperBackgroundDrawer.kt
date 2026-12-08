@@ -6,6 +6,7 @@ import android.graphics.Color
 import android.graphics.LinearGradient
 import android.graphics.MaskFilter
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.RadialGradient
 import android.graphics.Shader
 import com.mathhandwrite.app.model.PaperStyle
@@ -63,6 +64,37 @@ object PaperBackgroundDrawer {
     /** Vertical registration drift of a printed rule, in px. Sub-pixel on purpose. */
     private const val RULE_REGISTRATION_DRIFT = 0.45f
 
+    // Ruled-line registration ----------------------------------------------
+    /**
+     * The first baseline the renderer writes on sits this far below the top of
+     * its line box, expressed in text sizes.
+     *
+     * `HandwritingRenderer` lays a baseline `ascent` below the box top and every
+     * handwriting face here reports `-fontMetrics.ascent ≈ 0.95 · textSize`.
+     * Putting the first printed rule exactly on that y is what makes the
+     * writing *rest on* the rule instead of floating between two of them.
+     */
+    private const val ASCENT_RATIO = 0.95f
+
+    /** Reference A4 width; must stay in sync with `HandwritingRenderer`'s page scale. */
+    private const val A4_REFERENCE_WIDTH_PX = 1240f
+
+    /** `fontSizeSp` -> page px multiplier; mirror of the renderer's base scale. */
+    private const val BASE_TEXT_SCALE = 1.95f
+
+    // Reverse-side ghost bleed-through --------------------------------------
+    /** Shadowless cool gray-blue: what ink looks like through 70gsm of pulp. */
+    private const val GHOST_INK = 0xFF8FA6C0.toInt()
+
+    /** Blur radius of the ghost pass, in px — ink seen *through* the sheet. */
+    private const val GHOST_BLUR = 3.5f
+
+    /** Lowest ghost band alpha (a hint of a mirror image, nothing more). */
+    private const val GHOST_MIN_ALPHA = 5
+
+    /** Highest ghost band alpha. */
+    private const val GHOST_MAX_ALPHA = 10
+
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
 
     /**
@@ -88,6 +120,8 @@ object PaperBackgroundDrawer {
         if (width <= 0f || height <= 0f) return
 
         val safeLine = if (lineHeightPx.isFinite() && lineHeightPx > 4f) lineHeightPx else 64f
+        val marginX = config.marginPx.coerceAtLeast(0).toFloat()
+        val textSizePx = estimateTextSizePx(config)
 
         // Printed rules get a hair of blur at very low alpha: real ink spreads a
         // fraction of a pixel into the paper, which is exactly the difference
@@ -107,14 +141,38 @@ object PaperBackgroundDrawer {
         paint.shader = null
         paint.alpha = 255
 
+        // --- 1. Substrate -------------------------------------------------
+        // Filled first, and only once, so every later pass is ink *in* the
+        // sheet rather than a fill that wipes out what is already drawn.
+        canvas.drawColor(baseColorOf(config.paperStyle))
+
+        // --- 2. Reverse-side ghost bleed-through --------------------------
+        // Drawn straight after the substrate and *under* the printed rules: the
+        // ghost is ink on the far side of the sheet, so the front-side rules
+        // have to sit on top of it, not the other way round.
+        if (config.paperTextureEnabled && config.inkWarpAndBleed &&
+            config.paperStyle != PaperStyle.BLANK
+        ) {
+            drawGhostBleedThrough(canvas, width, height, safeLine, marginX, rng)
+        }
+
+        // --- 3. Printed rules, locked to the baseline lattice --------------
         when (config.paperStyle) {
             PaperStyle.BLANK -> drawBlank(canvas, width, height)
-            PaperStyle.LINED -> drawLined(canvas, width, height, safeLine, rng, ruleSoftener)
+            PaperStyle.LINED ->
+                drawLined(
+                    canvas, width, height, safeLine, marginX, textSizePx, rng, ruleSoftener
+                )
             PaperStyle.GRID -> drawGrid(canvas, width, height, safeLine, rng, ruleSoftener)
             PaperStyle.EXAM ->
-                drawExam(canvas, width, height, safeLine, pageIndex, rng, ruleSoftener)
+                drawExam(
+                    canvas, width, height, safeLine, marginX, textSizePx,
+                    pageIndex, rng, ruleSoftener
+                )
             PaperStyle.WARM_CREAM ->
-                drawWarmCream(canvas, width, height, safeLine, rng, ruleSoftener)
+                drawWarmCream(
+                    canvas, width, height, safeLine, marginX, textSizePx, rng, ruleSoftener
+                )
         }
 
         if (config.paperTextureEnabled) {
@@ -134,8 +192,8 @@ object PaperBackgroundDrawer {
     // ------------------------------------------------------------------
 
     private fun drawBlank(canvas: Canvas, width: Float, height: Float) {
-        canvas.drawColor(PAPER_WHITE)
-
+        // Substrate already filled by [drawPaper]: filling again here would wipe
+        // any pass drawn underneath it (the reverse-side ghost lives there).
         // Barely-there warm wash keeps the sheet from reading as flat white.
         paint.style = Paint.Style.FILL
         paint.color = 0xFFFFFDF6.toInt()
@@ -144,46 +202,56 @@ object PaperBackgroundDrawer {
         paint.alpha = 255
     }
 
+    /**
+     * Ruled notebook paper.
+     *
+     * The rules are not evenly spread over the page: they are locked to an
+     * arithmetic lattice that starts at [firstRuleY]. That is the exact y the
+     * renderer puts the baseline of its first text line on, and every following
+     * baseline is one [lineHeight] lower, so handwriting sits *on* the rules
+     * rather than hovering between them — the single biggest difference between
+     * "lines drawn behind text" and "a hand writing on ruled paper".
+     */
     private fun drawLined(
         canvas: Canvas,
         width: Float,
         height: Float,
         lineHeight: Float,
+        marginX: Float,
+        textSizePx: Float,
         rng: Random,
         softener: MaskFilter?
     ) {
-        canvas.drawColor(PAPER_WHITE)
+        val ruleLeft = (marginX - lineHeight * 0.45f).coerceAtLeast(width * 0.018f)
+        val ruleRight = width - marginX * 0.55f
+        val marginRuleX = (marginX - lineHeight * 0.22f).coerceAtLeast(0f)
+        val firstY = firstRuleY(marginX, lineHeight, textSizePx)
+        val lastY = height - marginX * 0.55f
 
-        val marginX = width * 0.095f
-        val top = height * 0.075f
-
-        // Horizontal ruled lines.
+        // Horizontal ruled lines, one per text baseline.
         paint.style = Paint.Style.STROKE
         paint.strokeWidth = max(1.1f, lineHeight * 0.02f)
         paint.color = RULE_BLUE_GRAY
 
-        var y = top
-        while (y <= height - top * 0.4f) {
+        var y = firstY
+        while (y <= lastY) {
             // Each rule is printed by a different pass of the same machine, so
             // no two neighbours share exactly the same ink density.
-            drawPrintedRule(
-                canvas,
-                marginX - lineHeight * 0.12f,
-                y,
-                width - marginX * 0.55f,
-                y,
-                118,
-                rng,
-                softener
-            )
+            drawPrintedRule(canvas, ruleLeft, y, ruleRight, y, 118, rng, softener)
             y += lineHeight
         }
 
-        // Faint red vertical margin rule.
+        // Faint red vertical margin rule, just left of the text column.
         paint.color = RULE_RED_MARGIN
         paint.alpha = 96
         paint.strokeWidth = max(1.4f, lineHeight * 0.028f)
-        canvas.drawLine(marginX, top - lineHeight * 0.5f, marginX, height - top * 0.3f, paint)
+        canvas.drawLine(
+            marginRuleX,
+            max(0f, firstY - lineHeight * 0.72f),
+            marginRuleX,
+            height - lineHeight * 0.3f,
+            paint
+        )
 
         paint.alpha = 255
         paint.maskFilter = null
@@ -198,8 +266,8 @@ object PaperBackgroundDrawer {
         rng: Random,
         softener: MaskFilter?
     ) {
-        canvas.drawColor(PAPER_GRID_BASE)
-
+        // Substrate already filled by [drawPaper]; re-filling here would erase
+        // the reverse-side ghost drawn underneath the grid.
         val cell = max(20f, lineHeight * 0.5f)
         val inset = width * 0.05f
         val right = width - inset
@@ -248,18 +316,25 @@ object PaperBackgroundDrawer {
         paint.style = Paint.Style.FILL
     }
 
+    /**
+     * Exam answer sheet: printed header plus a ruled answer area.
+     *
+     * The answer-area rules use the same [firstRuleY] lattice as
+     * [drawLined] — the first lattice row that clears the header divider is the
+     * first rule — so the answers land on the rules here too, instead of on a
+     * separate grid that only looks aligned because nobody measured it.
+     */
     private fun drawExam(
         canvas: Canvas,
         width: Float,
         height: Float,
         lineHeight: Float,
+        marginX: Float,
+        textSizePx: Float,
         pageIndex: Int,
         rng: Random,
         softener: MaskFilter?
     ) {
-        canvas.drawColor(PAPER_EXAM)
-
-        val marginX = width * 0.085f
         val headerTop = height * 0.052f
         val headerBaseline = headerTop + lineHeight * 0.52f
 
@@ -303,10 +378,13 @@ object PaperBackgroundDrawer {
             190, rng, softener
         )
 
-        // Clean ruled writing area below the header.
+        // Clean ruled writing area below the header, on the baseline lattice.
         paint.strokeWidth = max(1f, lineHeight * 0.016f)
         paint.color = RULE_EXAM
-        var y = dividerY + lineHeight * 0.9f
+
+        val bodyTop = dividerY + lineHeight * 0.55f
+        var y = firstRuleY(marginX, lineHeight, textSizePx)
+        while (y < bodyTop) y += lineHeight
         while (y <= height - lineHeight * 0.5f) {
             drawPrintedRule(canvas, marginX, y, width - marginX, y, 105, rng, softener)
             y += lineHeight
@@ -314,10 +392,11 @@ object PaperBackgroundDrawer {
 
         // Left border rule, giving the answer sheet a stitched binding edge.
         paint.strokeWidth = max(1.4f, lineHeight * 0.022f)
+        val edgeX = (marginX - lineHeight * 0.62f).coerceAtLeast(width * 0.035f)
         drawPrintedRule(
             canvas,
-            marginX * 0.62f, headerTop * 0.55f,
-            marginX * 0.62f, height - lineHeight * 0.35f,
+            edgeX, headerTop * 0.55f,
+            edgeX, height - lineHeight * 0.35f,
             150, rng, softener
         )
 
@@ -326,37 +405,145 @@ object PaperBackgroundDrawer {
         paint.style = Paint.Style.FILL
     }
 
+    /**
+     * Eye-friendly cream paper with a single ruling — same baseline lattice as
+     * [drawLined], so the warm paper behaves like the white one under the pen.
+     */
     private fun drawWarmCream(
         canvas: Canvas,
         width: Float,
         height: Float,
         lineHeight: Float,
+        marginX: Float,
+        textSizePx: Float,
         rng: Random,
         softener: MaskFilter?
     ) {
-        canvas.drawColor(PAPER_CREAM)
-
-        val marginX = width * 0.085f
-        val top = height * 0.07f
-
         paint.style = Paint.Style.STROKE
         paint.strokeWidth = max(1f, lineHeight * 0.018f)
         paint.color = RULE_CREAM
 
-        var y = top
-        while (y <= height - top * 0.4f) {
-            drawPrintedRule(
-                canvas,
-                marginX, y,
-                width - marginX * 0.55f, y,
-                105, rng, softener
-            )
+        val ruleLeft = (marginX - lineHeight * 0.45f).coerceAtLeast(width * 0.018f)
+        val ruleRight = width - marginX * 0.55f
+        val lastY = height - marginX * 0.55f
+
+        var y = firstRuleY(marginX, lineHeight, textSizePx)
+        while (y <= lastY) {
+            drawPrintedRule(canvas, ruleLeft, y, ruleRight, y, 105, rng, softener)
             y += lineHeight
         }
 
         paint.alpha = 255
         paint.maskFilter = null
         paint.style = Paint.Style.FILL
+    }
+
+    // ------------------------------------------------------------------
+    // Reverse-side ghost bleed-through (纸背透字)
+    // ------------------------------------------------------------------
+
+    /**
+     * Faint mirrored writing showing *through* a thin 70gsm sheet from the
+     * reverse side.
+     *
+     * This is the cue that no renderer ever draws but every real notebook has:
+     * when you photograph or scan a page written on cheap paper, the lines on
+     * the back appear as ultra-low-contrast, blurred, cool-toned shapes that sit
+     * between your own rules. Nobody consciously notices them — but remove them
+     * and the page immediately looks like a digital canvas.
+     *
+     * Two details make it read as physical rather than as a decorative texture:
+     *  - **out of phase** — the reverse side is never registered to the front,
+     *    so the bands start [lineHeight] * 0.86 down and drift by a few percent
+     *    per line rather than locking to the front rules;
+     *  - **blurred** — the ink is seen through ~100µm of pulp, so every stroke
+     *    goes through [BlurMaskFilter] at [GHOST_BLUR] px. If the platform
+     *    refuses the filter the pass degrades to a sharper, still-faint band.
+     */
+    private fun drawGhostBleedThrough(
+        canvas: Canvas,
+        width: Float,
+        height: Float,
+        lineHeight: Float,
+        marginX: Float,
+        rng: Random
+    ) {
+        if (width < 16f || height < 16f || lineHeight < 6f) return
+
+        val softener: MaskFilter? = runCatching {
+            BlurMaskFilter(GHOST_BLUR, BlurMaskFilter.Blur.NORMAL) as MaskFilter
+        }.getOrNull()
+
+        val left = marginX * 0.42f
+        val right = width - marginX * 0.35f
+        val span = right - left
+        if (span <= 8f) return
+
+        paint.reset()
+        paint.isAntiAlias = true
+        paint.style = Paint.Style.STROKE
+        paint.strokeCap = Paint.Cap.ROUND
+        paint.strokeJoin = Paint.Join.ROUND
+        paint.color = GHOST_INK
+        paint.maskFilter = softener
+
+        var bandY = lineHeight * 0.86f
+        while (bandY < height) {
+            paint.alpha = GHOST_MIN_ALPHA +
+                rng.nextInt(0, GHOST_MAX_ALPHA - GHOST_MIN_ALPHA + 1)
+
+            // Walk right-to-left: the reverse side is mirrored, so its writing
+            // runs away from the spine the other way round.
+            var x = right
+            val clusters = 3 + rng.nextInt(0, 4)
+            var cluster = 0
+            while (cluster < clusters && x > left + span * 0.06f) {
+                val clusterWidth = span * (0.06f + rng.nextFloat() * 0.13f)
+                drawGhostCluster(canvas, x, bandY, clusterWidth, lineHeight, rng)
+                x -= clusterWidth + span * (0.05f + rng.nextFloat() * 0.22f)
+                cluster++
+            }
+
+            // No two reverse-side lines are the same distance apart either.
+            bandY += lineHeight * (0.92f + rng.nextFloat() * 0.16f)
+        }
+
+        paint.maskFilter = null
+        paint.alpha = 255
+        paint.strokeWidth = 1f
+        paint.strokeCap = Paint.Cap.BUTT
+        paint.strokeJoin = Paint.Join.MITER
+        paint.style = Paint.Style.FILL
+    }
+
+    /**
+     * One cluster of reverse-side strokes: a handful of short, almost straight
+     * segments at slightly different heights and tilts, exactly what the back of
+     * a line of handwriting looks like once it has bled through.
+     */
+    private fun drawGhostCluster(
+        canvas: Canvas,
+        rightX: Float,
+        bandY: Float,
+        clusterWidth: Float,
+        lineHeight: Float,
+        rng: Random
+    ) {
+        val strokes = 2 + rng.nextInt(0, 4)
+        val path = Path()
+        var segment = 0
+        while (segment < strokes) {
+            val cx = rightX - clusterWidth * (segment + 0.35f) / (strokes + 0.6f)
+            val half = clusterWidth / (strokes + 0.6f) * (0.22f + rng.nextFloat() * 0.30f)
+            val cy = bandY + (rng.nextFloat() - 0.5f) * lineHeight * 0.30f
+            val tilt = (rng.nextFloat() - 0.5f) * lineHeight * 0.10f
+
+            path.moveTo(cx - half, cy)
+            path.quadTo(cx, cy + tilt, cx + half, cy + tilt * 0.35f)
+            segment++
+        }
+        paint.strokeWidth = 1f + rng.nextFloat() * 1.5f
+        canvas.drawPath(path, paint)
     }
 
     // ------------------------------------------------------------------
@@ -585,6 +772,39 @@ object PaperBackgroundDrawer {
     // ------------------------------------------------------------------
     // Helpers
     // ------------------------------------------------------------------
+
+    /** Substrate tint of each paper style, painted once at the start of a page. */
+    private fun baseColorOf(style: PaperStyle): Int = when (style) {
+        PaperStyle.BLANK -> PAPER_WHITE
+        PaperStyle.LINED -> PAPER_WHITE
+        PaperStyle.GRID -> PAPER_GRID_BASE
+        PaperStyle.EXAM -> PAPER_EXAM
+        PaperStyle.WARM_CREAM -> PAPER_CREAM
+    }
+
+    /**
+     * y of the first ruled line, i.e. the y of the first text baseline.
+     *
+     * `HandwritingRenderer` starts its layout cursor at
+     * `marginPx + 0.08 * lineHeightPx` and drops each baseline `ascent` further,
+     * where the handwriting faces report `ascent ≈ ASCENT_RATIO * textSize`.
+     * Rebuilding that sum here is what locks printing to handwriting: rule *n*
+     * is then exactly under baseline *n*, for every page and every style.
+     */
+    private fun firstRuleY(marginPx: Float, lineHeightPx: Float, textSizePx: Float): Float =
+        marginPx + lineHeightPx * 0.08f + textSizePx * ASCENT_RATIO
+
+    /**
+     * Page text size in px for [config].
+     *
+     * Deliberately identical to `HandwritingRenderer.resolveTextSizePx`: the
+     * drawing code owns the real value, and any drift between the two would show
+     * up as handwriting floating a few pixels off the rules.
+     */
+    private fun estimateTextSizePx(config: RenderConfig): Float {
+        val pageScale = config.pageWidthPx.coerceAtLeast(64) / A4_REFERENCE_WIDTH_PX
+        return (config.fontSizeSp * BASE_TEXT_SCALE * pageScale).coerceIn(18f, 160f)
+    }
 
     private fun resolveWidth(canvas: Canvas, config: RenderConfig): Float {
         val w = canvas.width.toFloat()

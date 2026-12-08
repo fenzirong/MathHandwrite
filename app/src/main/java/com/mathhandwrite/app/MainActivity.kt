@@ -235,6 +235,16 @@ private fun MathHandwriteApp(
                                 it.copy(paperTextureEnabled = enabled)
                             }
                         },
+                        onInkWarpToggle = { enabled ->
+                            viewModel.applyStyleChangeAndRender {
+                                it.copy(inkWarpAndBleed = enabled)
+                            }
+                        },
+                        onPageCurlToggle = { enabled ->
+                            viewModel.applyStyleChangeAndRender {
+                                it.copy(pageCurl3D = enabled)
+                            }
+                        },
                         onPhotoFilterPresetChange = viewModel::selectPhotoFilterPreset,
                         onAutoCropToggle = viewModel::setAutoCropToContent,
                         onPerspectiveTiltChange = { tilt ->
