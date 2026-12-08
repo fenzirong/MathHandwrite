@@ -78,6 +78,18 @@ v1.2.0 把原来"一款中文字体 + 一款英文字体"的方案整个换掉�
 
 ## 更新日志
 
+### v1.3.0 · 体积大幅瘦身
+
+这一版不加功能，只做减法：安装包从"一个塞满东西的万能包"变成**按 CPU 架构拆分的两个瘦身包**。
+
+| 优化 | 做法 | 效果 |
+| --- | --- | --- |
+| 🔤 字库裁剪 | 手写字体按 **GB2312 常用字 + 数学符号** 子集重新出包（`Yozai` / `XiaolaiSC` / `JasonHandwriting` 三款中文字体，`Caveat` 只保留拉丁字符集），不再把 CJK 全字库整块塞进 `assets` | 字库体积大幅下降，仍覆盖作业里会出现的全部常用汉字，以及 `∫ ∑ √ ≠ ≤ ≥ π θ α β` 等数学符号 |
+| 🧩 ABI 分包 | `splits.abi` 只保留 `arm64-v8a` 与 `armeabi-v7a`，彻底剔除 `x86` / `x86_64` 模拟器二进制 | 不再随包分发真机永远用不到的模拟器 `.so`；每次发版产出两个按架构拆分的 APK，各自体积明显小于原来的万能包 |
+| 🗜️ `.so` 压缩 + 多语言精简 | `packaging.jniLibs.useLegacyPackaging = true` 让 ML Kit OCR 等原生库在 APK 内以 deflate 压缩存储；`androidResources.localeFilters` 只保留 `zh` / `zh-rCN` / `en` | 原生库的下载体积明显变小，`resources.arsc` 丢掉 Material / Play Services 带进来的上百个语言目录 |
+
+**该下哪个包？** 2017 年之后的安卓手机（几乎所有 64 位机型，含全部骁龙 / 天玑 / 麒麟设备）请下 **`MathHandwrite-<tag>-arm64-v8a-release.apk`**；只有很老的 32 位设备才需要 `...-armeabi-v7a-release.apk`。两个包功能完全一致，区别只是内含的原生库架构不同。
+
 ### v1.2.0
 
 **字体：从 1 款中文字体 → 3 款真实硬笔手写体**
@@ -144,10 +156,12 @@ app/src/main/java/com/mathhandwrite/app/
 
 1. 打开仓库右侧 **Releases**（或直接访问 `https://github.com/<owner>/<repo>/releases`）
 2. 选择最新的 `vX.Y.Z` 版本
-3. 在 **Assets** 里下载 `MathHandwrite-vX.Y.Z-release.apk`
+3. 在 **Assets** 里按手机架构选一个：
+   - **`MathHandwrite-vX.Y.Z-arm64-v8a-release.apk`** ← 绝大多数手机选这个（64 位 ARM）
+   - `MathHandwrite-vX.Y.Z-armeabi-v7a-release.apk` ← 仅老旧的 32 位设备
 4. 传到手机安装（首次需允许"安装未知来源应用"）
 
-Release 版是 **R8 混淆 + 资源压缩 + 正式签名** 的产物，体积更小、启动更快，安装后不会被 Play Protect 标记为调试包。每个 Release 同时附带 `SHA256SUMS.txt`，可用 `sha256sum -c` 校验完整性；流水线内部还会用 `apksigner verify`（缺失时回退 `jarsigner -verify`）确认签名链。
+Release 版是 **R8 混淆 + 资源压缩 + 正式签名 + 字库/ABI/语言精简** 的产物，体积更小、启动更快，安装后不会被 Play Protect 标记为调试包。每个 Release 同时附带 `SHA256SUMS.txt`（覆盖该版本**全部 ABI 的 APK**），可用 `sha256sum -c SHA256SUMS.txt` 校验完整性；流水线内部还会对每个 APK 单独跑 `apksigner verify`（缺失时回退 `jarsigner -verify`）确认签名链。
 
 ### 方式二：在 Actions 里手动触发一次自动发版
 
@@ -165,10 +179,10 @@ Checkout (fetch-depth: 0)
   → Decode release keystore        # 有 secret 就解码，没有就生成临时 PKCS12
   → Verify handwriting fonts       # 校验 4 款内置字体（随仓库提交），缺失时才回退下载
   → gradle testDebugUnitTest
-  → gradle assembleRelease -PversionName=… -PversionCode=…
-  → apksigner / jarsigner 验证签名 + 生成 SHA256SUMS.txt
-  → actions/upload-artifact@v4
-  → gh release create / gh release upload --clobber
+  → gradle assembleRelease -PversionName=… -PversionCode=…   # 按 ABI 产出 app-<abi>-release.apk
+  → 遍历 app-*-release.apk：apksigner / jarsigner 逐个验证签名 + 生成覆盖全部 APK 的 SHA256SUMS.txt
+  → actions/upload-artifact@v4（dist/*.apk + dist/SHA256SUMS.txt）
+  → gh release create / gh release upload --clobber（全部 APK + SHA256SUMS.txt）
 ```
 
 `VERSION_NAME` 直接取自 tag（去掉前缀 `v`），`VERSION_CODE` 取 `git rev-list --count HEAD + 1`，因此**每次发版的 versionCode 严格递增**，可以直接覆盖安装升级。
@@ -209,13 +223,15 @@ base64 -w 0 release-keystore.jks
 # 需要 JDK 17 + Android SDK 35
 gradle testDebugUnitTest
 
-# debug
+# debug（ABI 分包，每个架构一个包）
 gradle assembleDebug
-# 产物：app/build/outputs/apk/debug/app-debug.apk
+# 产物：app/build/outputs/apk/debug/app-arm64-v8a-debug.apk
+#       app/build/outputs/apk/debug/app-armeabi-v7a-debug.apk
 
 # release（默认 versionName=1.1.0 / versionCode=2，未配置 keystore 时用 debug 签名）
 gradle assembleRelease
-# 产物：app/build/outputs/apk/release/app-release.apk
+# 产物：app/build/outputs/apk/release/app-arm64-v8a-release.apk
+#       app/build/outputs/apk/release/app-armeabi-v7a-release.apk
 
 # release（自定义版本号，走环境变量里的正式签名）
 export SIGNING_KEYSTORE_PATH=/absolute/path/release-keystore.jks

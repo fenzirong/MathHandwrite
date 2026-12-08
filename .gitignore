@@ -60,3 +60,7 @@ secrets.properties
 dist/
 *.idsig
 
+# Python bytecode from scripts/ (font subsetting tooling)
+__pycache__/
+*.pyc
+

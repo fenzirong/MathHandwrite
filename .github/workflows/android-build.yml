@@ -127,12 +127,19 @@ jobs:
         run: gradle testDebugUnitTest --stacktrace
 
       - name: Assemble debug APK
-        run: gradle assembleDebug --stacktrace
+        run: |
+          set -euo pipefail
+          gradle assembleDebug --stacktrace
+          # ABI splits are enabled, so we get one APK per ABI instead of a
+          # single app-debug.apk.
+          ls -lh app/build/outputs/apk/debug/
 
       - name: Upload debug APK
         uses: actions/upload-artifact@v4
         with:
           name: MathHandwrite-debug-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          # ABI splits (arm64-v8a / armeabi-v7a) mean multiple debug APKs; the
+          # glob uploads every split output instead of hard-coding one name.
+          path: app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
           retention-days: 30

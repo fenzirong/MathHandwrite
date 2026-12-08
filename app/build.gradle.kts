@@ -35,6 +35,33 @@ android {
         versionName = appVersionName
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+
+        // Locale filtering (v1.3.0 size trim). `androidResources.localeFilters`
+        // only exists from AGP 8.8+ and this project pins AGP 8.7.3, where it is
+        // an unresolved-reference script failure; `resourceConfigurations` is the
+        // 8.7.x spelling (deprecated but still functional from 8.8+).
+        resourceConfigurations += listOf("zh", "zh-rCN", "en")
+    }
+
+    // -----------------------------------------------------------------------
+    // ABI splits (v1.3.0 size trim)
+    //
+    // ML Kit text-recognition ships a fat .so set that includes x86 / x86_64
+    // emulator builds no real phone ever loads. Splitting per ABI and keeping
+    // only the two ARM variants drops the emulator binaries entirely and emits
+    // one slim APK per ABI instead of a single universal one.
+    //
+    // Output consumed by .github/workflows/release.yml:
+    //   app/build/outputs/apk/release/app-arm64-v8a-release.apk
+    //   app/build/outputs/apk/release/app-armeabi-v7a-release.apk
+    // -----------------------------------------------------------------------
+    splits {
+        abi {
+            isEnable = true
+            reset()
+            include("arm64-v8a", "armeabi-v7a")
+            isUniversalApk = false
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -104,6 +131,19 @@ android {
     packaging {
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
+        }
+
+        // -------------------------------------------------------------------
+        // v1.3.0 size trim: store native libraries compressed.
+        //
+        // AGP 8.x defaults `useLegacyPackaging = false`, which stores every
+        // jniLibs entry STORED (uncompressed) — the classic reason an
+        // ML Kit OCR APK balloons. Setting it back to `true` packs the .so
+        // files with deflate, and the ~30–40% native-lib compression gain
+        // lands directly in the download size.
+        // -------------------------------------------------------------------
+        jniLibs {
+            useLegacyPackaging = true
         }
     }
 }
