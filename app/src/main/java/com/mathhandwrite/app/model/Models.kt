@@ -52,6 +52,7 @@ enum class PhotoFilterPreset(val displayName: String) {
     NONE("纯净电子稿"),
     DESK_PHOTO("课桌实拍"),
     NATURAL_DAYLIGHT("自然光实拍"),
+    NIGHT_STUDY("台灯夜读实拍"),
     SCAN_ENHANCED("扫描增强")
 }
 

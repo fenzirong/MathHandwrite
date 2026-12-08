@@ -44,23 +44,30 @@ android {
     }
 
     // -----------------------------------------------------------------------
-    // ABI splits (v1.3.0 size trim)
+    // ABI splits (v1.3.0 size trim, v1.4.0 restores the universal package)
     //
     // ML Kit text-recognition ships a fat .so set that includes x86 / x86_64
     // emulator builds no real phone ever loads. Splitting per ABI and keeping
     // only the two ARM variants drops the emulator binaries entirely and emits
-    // one slim APK per ABI instead of a single universal one.
+    // one slim APK per ABI instead of a single fat one.
+    //
+    // v1.4.0: `isUniversalApk = true` keeps both slim ARM APKs *and* adds a
+    // third all-ABI package. That universal build is the only variant that
+    // also carries x86 / x86_64, so emulator users (and anyone who does not
+    // know their ABI) get a single download that always installs.
     //
     // Output consumed by .github/workflows/release.yml:
-    //   app/build/outputs/apk/release/app-arm64-v8a-release.apk
-    //   app/build/outputs/apk/release/app-armeabi-v7a-release.apk
+    //   app/build/outputs/apk/release/app-arm64-v8a-release.apk    (~16 MB)
+    //   app/build/outputs/apk/release/app-armeabi-v7a-release.apk  (~15 MB)
+    //   app/build/outputs/apk/release/app-universal-release.apk    (all ABIs)
+    // The workflow renames the universal one to ...-all-release.apk on dist.
     // -----------------------------------------------------------------------
     splits {
         abi {
             isEnable = true
             reset()
             include("arm64-v8a", "armeabi-v7a")
-            isUniversalApk = false
+            isUniversalApk = true
         }
     }
 

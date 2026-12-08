@@ -54,6 +54,9 @@ v1.2.0 把原来"一款中文字体 + 一款英文字体"的方案整个换掉�
 | 课桌实拍 | 俯拍桌面，轻微歪斜 + 强侧光 + 明显传感器噪点 | +35% | 55% | 35% |
 | 自然光实拍 | 靠窗手持，反向轻微倾斜 + 柔和光 + 轻噪点 | −25% | 40% | 25% |
 | 扫描增强 | 平板扫描仪质感，完全摆正 + 极弱光影 + 近乎无噪点 | 0% | 20% | 10% |
+| 台灯夜读实拍 ✨ | 暖黄台灯近距离照明，强明暗对比 + 轻微高光溢出 + 更明显噪点 | +15% | 70% | 45% |
+
+> v1.4.0 起，渲染端还叠加笔记本脊阴影、纸浆纤维、墨洇微光晕、字形长宽独立抖动、手腕位移书写簇、圆柱面翻页光与手机俯拍阴影 —— 详见文末更新日志。
 
 - **透视倾斜角度**（−100% … +100%）：模拟相机没有完全摆正时纸面产生的梯形畸变，正负号控制倾斜方向
 - **桌面光影强度**（0–100%）：叠加桌面侧向明暗渐变与纸张投影，让画面有"厚度"
@@ -77,6 +80,39 @@ v1.2.0 把原来"一款中文字体 + 一款英文字体"的方案整个换掉�
 ---
 
 ## 更新日志
+
+### v1.4.0 · 更像真拍的一张纸 + 发版改出三个包
+
+这一版两条线一起走：**手写与拍照的真实感再上一层**，以及**发版重新提供万能包**。
+
+#### ✍️ 手写与拍照真实感
+
+| 改进 | 说明 |
+| --- | --- |
+| 📓 笔记本脊阴影 | 沿订口内侧叠加一道随页数变化的弧形暗部，靠脊一侧的纸面被"压"出厚度，不再是均匀的一张白纸 |
+| 🧻 纸浆纤维 | 微观纤维颗粒替代原来的均匀噪声：疏密不均、方向随机，放大看有真实纸浆的绒毛感 |
+| 🖋️ 墨洇微光晕 | 每一笔的边界生成极淡的墨洇光晕（ink-bleed micro-halo），笔画边缘不再是矢量渲染那种刀切般的锐利 |
+| 📐 字形长宽独立抖动 | 单字的 X / Y 比例**各自独立**随机缩放，破掉"整段字同一个缩放系数"的机械感——有的字偏瘦长，有的偏扁宽 |
+| 🤝 手腕位移书写簇 | 连续若干字组成一个"书写簇"，簇内共享同一次手腕平移偏移，模拟人手写完一段需要挪手，笔迹整体会成段地轻微漂移 |
+| 📄 圆柱面翻页光 | 页面按圆柱面做弧面明暗：中间受光、左右两侧渐暗，接近纸张被翻起后自然弯曲的受光形态 |
+| 📱 手机俯拍阴影 | 模拟手机悬在纸面上方时投下的柔和近影，画面重心附近略暗、边缘回亮 |
+| 💡 新增 `台灯夜读实拍` 预设 | 暖黄台灯近距离照明 + 强明暗对比 + 轻微高光溢出 + 更明显的噪点，一套参数直接出"晚上在书桌上赶作业"的成片 |
+
+以上除新增预设外都作用于既有渲染管线，`RenderConfig.seed` 固定时结果依旧完全可复现。
+
+#### 📦 发版：三个签名 APK
+
+从 v1.4.0 起，GitHub Releases 同时提供 **3 个正式签名 APK**，`SHA256SUMS.txt` 一次覆盖三者：
+
+| APK | 体积 | 适用 |
+| --- | --- | --- |
+| `MathHandwrite-<tag>-arm64-v8a-release.apk` | ~16 MB | **推荐**，2017 年后几乎所有安卓手机（64 位 ARM） |
+| `MathHandwrite-<tag>-armeabi-v7a-release.apk` | ~15 MB | 仅老旧的 32 位设备 |
+| `MathHandwrite-<tag>-all-release.apk` | 全能包 | **万能包**：内含全部 ABI（含 x86 / x86_64），真机与模拟器通吃，不确定机型时选它 |
+
+- `app/build.gradle.kts` 里 `splits.abi.isUniversalApk = true`：两个瘦身包照旧产出，**额外**再出一个 `app-universal-release.apk`，发版流水线把它重命名为 `...-all-release.apk`
+- 三个包都会被 `apksigner verify`（缺失时回退 `jarsigner -verify`）逐个校验签名，任何一个缺失都会让流水线直接失败，不会静默发出一个缺包的版本
+- 三个包功能完全一致，区别只是内含的原生库架构不同；万能包体积更大，因为它同时带着模拟器用的 `.so`
 
 ### v1.3.0 · 体积大幅瘦身
 
@@ -156,12 +192,13 @@ app/src/main/java/com/mathhandwrite/app/
 
 1. 打开仓库右侧 **Releases**（或直接访问 `https://github.com/<owner>/<repo>/releases`）
 2. 选择最新的 `vX.Y.Z` 版本
-3. 在 **Assets** 里按手机架构选一个：
-   - **`MathHandwrite-vX.Y.Z-arm64-v8a-release.apk`** ← 绝大多数手机选这个（64 位 ARM）
-   - `MathHandwrite-vX.Y.Z-armeabi-v7a-release.apk` ← 仅老旧的 32 位设备
+3. 在 **Assets** 里按手机架构选一个（v1.4.0 起有 3 个包）：
+   - **`MathHandwrite-vX.Y.Z-arm64-v8a-release.apk`** ← 绝大多数手机选这个（64 位 ARM，~16 MB）
+   - `MathHandwrite-vX.Y.Z-armeabi-v7a-release.apk` ← 仅老旧的 32 位设备（~15 MB）
+   - `MathHandwrite-vX.Y.Z-all-release.apk` ← **万能包**（全部 ABI 打包在一起，模拟器 / 不确定机型时选它）
 4. 传到手机安装（首次需允许"安装未知来源应用"）
 
-Release 版是 **R8 混淆 + 资源压缩 + 正式签名 + 字库/ABI/语言精简** 的产物，体积更小、启动更快，安装后不会被 Play Protect 标记为调试包。每个 Release 同时附带 `SHA256SUMS.txt`（覆盖该版本**全部 ABI 的 APK**），可用 `sha256sum -c SHA256SUMS.txt` 校验完整性；流水线内部还会对每个 APK 单独跑 `apksigner verify`（缺失时回退 `jarsigner -verify`）确认签名链。
+Release 版是 **R8 混淆 + 资源压缩 + 正式签名 + 字库/ABI/语言精简** 的产物，体积更小、启动更快，安装后不会被 Play Protect 标记为调试包。每个 Release 同时附带 `SHA256SUMS.txt`（覆盖该版本**全部 3 个 APK**），可用 `sha256sum -c SHA256SUMS.txt` 校验完整性；流水线内部还会对每个 APK 单独跑 `apksigner verify`（缺失时回退 `jarsigner -verify`）确认签名链。
 
 ### 方式二：在 Actions 里手动触发一次自动发版
 
@@ -179,10 +216,11 @@ Checkout (fetch-depth: 0)
   → Decode release keystore        # 有 secret 就解码，没有就生成临时 PKCS12
   → Verify handwriting fonts       # 校验 4 款内置字体（随仓库提交），缺失时才回退下载
   → gradle testDebugUnitTest
-  → gradle assembleRelease -PversionName=… -PversionCode=…   # 按 ABI 产出 app-<abi>-release.apk
-  → 遍历 app-*-release.apk：apksigner / jarsigner 逐个验证签名 + 生成覆盖全部 APK 的 SHA256SUMS.txt
-  → actions/upload-artifact@v4（dist/*.apk + dist/SHA256SUMS.txt）
-  → gh release create / gh release upload --clobber（全部 APK + SHA256SUMS.txt）
+  → gradle assembleRelease -PversionName=… -PversionCode=…   # 产出 app-<abi>-release.apk ×2 + app-universal-release.apk
+  → 遍历 app-*-release.apk：apksigner / jarsigner 逐个验证签名（共 3 个）+ 生成覆盖全部 3 个 APK 的 SHA256SUMS.txt
+  → universal 包重命名为 MathHandwrite-<tag>-all-release.apk（另两个保留 arm64-v8a / armeabi-v7a 后缀）
+  → actions/upload-artifact@v4（dist/*.apk ×3 + dist/SHA256SUMS.txt）
+  → gh release create / gh release upload --clobber（3 个 APK + SHA256SUMS.txt）
 ```
 
 `VERSION_NAME` 直接取自 tag（去掉前缀 `v`），`VERSION_CODE` 取 `git rev-list --count HEAD + 1`，因此**每次发版的 versionCode 严格递增**，可以直接覆盖安装升级。
@@ -227,11 +265,13 @@ gradle testDebugUnitTest
 gradle assembleDebug
 # 产物：app/build/outputs/apk/debug/app-arm64-v8a-debug.apk
 #       app/build/outputs/apk/debug/app-armeabi-v7a-debug.apk
+#       app/build/outputs/apk/debug/app-universal-debug.apk
 
 # release（默认 versionName=1.1.0 / versionCode=2，未配置 keystore 时用 debug 签名）
 gradle assembleRelease
 # 产物：app/build/outputs/apk/release/app-arm64-v8a-release.apk
 #       app/build/outputs/apk/release/app-armeabi-v7a-release.apk
+#       app/build/outputs/apk/release/app-universal-release.apk   ← isUniversalApk = true
 
 # release（自定义版本号，走环境变量里的正式签名）
 export SIGNING_KEYSTORE_PATH=/absolute/path/release-keystore.jks

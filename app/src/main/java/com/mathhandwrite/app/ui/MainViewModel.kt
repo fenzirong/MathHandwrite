@@ -477,6 +477,10 @@ ${'$'}${'$'}
  *   strong side shadow, noticeable sensor grain.
  * - [PhotoFilterPreset.NATURAL_DAYLIGHT] - handheld near a window: opposite
  *   tilt, softer light, mild grain.
+ * - [PhotoFilterPreset.NIGHT_STUDY] - homework snapped under a single desk
+ *   lamp: a decided right-leaning tilt, the heaviest lighting of any preset
+ *   (so the lamp spotlight, the notebook page arch and the overhead phone
+ *   shadow all read), and high-ISO grain because the sensor is straining.
  * - [PhotoFilterPreset.SCAN_ENHANCED] - flatbed-style scan: perfectly straight,
  *   minimal lighting, near-zero grain.
  */
@@ -485,6 +489,7 @@ private val PhotoFilterPreset.defaultPerspectiveTilt: Float
         PhotoFilterPreset.NONE -> 0f
         PhotoFilterPreset.DESK_PHOTO -> 0.35f
         PhotoFilterPreset.NATURAL_DAYLIGHT -> -0.25f
+        PhotoFilterPreset.NIGHT_STUDY -> 0.42f
         PhotoFilterPreset.SCAN_ENHANCED -> 0f
     }
 
@@ -493,6 +498,7 @@ private val PhotoFilterPreset.defaultShadowLighting: Float
         PhotoFilterPreset.NONE -> 0f
         PhotoFilterPreset.DESK_PHOTO -> 0.55f
         PhotoFilterPreset.NATURAL_DAYLIGHT -> 0.40f
+        PhotoFilterPreset.NIGHT_STUDY -> 0.72f
         PhotoFilterPreset.SCAN_ENHANCED -> 0.20f
     }
 
@@ -501,5 +507,6 @@ private val PhotoFilterPreset.defaultCameraGrain: Float
         PhotoFilterPreset.NONE -> 0f
         PhotoFilterPreset.DESK_PHOTO -> 0.35f
         PhotoFilterPreset.NATURAL_DAYLIGHT -> 0.25f
+        PhotoFilterPreset.NIGHT_STUDY -> 0.45f
         PhotoFilterPreset.SCAN_ENHANCED -> 0.10f
     }

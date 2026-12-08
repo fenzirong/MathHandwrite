@@ -184,12 +184,68 @@ class HandwritingRenderer(private val context: Context) {
                     val lineSlope = (rng.nextFloat() - 0.5f) * 2f * LINE_SLOPE_RAD * intensity
                     val lineStartX = drawX
 
+                    // --- wrist-shift clusters -------------------------------
+                    // A human hand does not glide across the sheet: it writes
+                    // 4-7 characters in one comfortable wrist position, then
+                    // shifts a couple of pixels to reset. Each shift leaves a
+                    // *tiny* registration error in both axes, and the pen, having
+                    // just been re-planted, lays down a hair more ink on the first
+                    // 1-2 characters of the new phrase. The offset mean-reverts,
+                    // so a long line stays straight while every phrase keeps its
+                    // own micro misalignment.
+                    var clusterLeft = CLUSTER_MIN + rng.nextInt(0, CLUSTER_SPAN)
+                    var wristX = 0f
+                    var wristY = 0f
+                    var phraseHead = 0
+                    var afterPunctuation = false
+
                     for (atom in line.atoms) {
-                        val atomBaseline = baseline + (drawX - lineStartX) * lineSlope
+                        if (clusterLeft <= 0) {
+                            clusterLeft = CLUSTER_MIN + rng.nextInt(0, CLUSTER_SPAN)
+                            wristX = (
+                                wristX * 0.45f +
+                                    (rng.nextFloat() - 0.5f) * 2f * textSizePx *
+                                    WRIST_X_STEP * intensity
+                                )
+                                .coerceIn(
+                                    -textSizePx * WRIST_X_STEP,
+                                    textSizePx * WRIST_X_STEP
+                                )
+                            wristY = (
+                                wristY * 0.45f +
+                                    (rng.nextFloat() - 0.5f) * 2f * textSizePx *
+                                    WRIST_Y_STEP * intensity
+                                )
+                                .coerceIn(
+                                    -textSizePx * WRIST_Y_STEP,
+                                    textSizePx * WRIST_Y_STEP
+                                )
+                            phraseHead = 1 + rng.nextInt(0, 2)
+                        } else if (afterPunctuation) {
+                            // Lifting the pen for 。，、 restarts the stroke the
+                            // same way a wrist shift does.
+                            phraseHead = max(phraseHead, 1)
+                        }
+                        clusterLeft--
+
+                        // Heaviest on the first character, half of that on the
+                        // second, then gone: ink pressure easing out naturally.
+                        val inkBoost = when {
+                            phraseHead <= 0 -> 0f
+                            phraseHead >= 2 -> PHRASE_HEAD_BOOST * intensity
+                            else -> PHRASE_HEAD_BOOST * 0.55f * intensity
+                        }
+                        if (phraseHead > 0) phraseHead--
+
+                        val atomBaseline =
+                            baseline + (drawX - lineStartX) * lineSlope + wristY
                         drawAtom(
-                            canvas, atom, drawX, atomBaseline, paint, config, rng, cjkFallback
+                            canvas, atom, drawX + wristX, atomBaseline,
+                            paint, config, rng, cjkFallback, inkBoost
                         )
                         drawX += atom.width
+                        afterPunctuation =
+                            atom.text?.lastOrNull()?.let { it in PUNCTUATION } ?: false
                     }
 
                     // Ink extent: the baseline plus the descenders, plus a hair
@@ -629,6 +685,10 @@ class HandwritingRenderer(private val context: Context) {
      * `paint.alpha`, because [MathLayoutEngine.draw] owns the alpha channel for
      * each individual glyph and stroke. A bounded layer multiplies on top of
      * that, and stays cheap because it only covers the atom's own box.
+     *
+     * @param inkBoost extra ink pressure (0..~255-alpha units) added on top of
+     *        the base wander. [render] uses it on the 1-2 characters that start
+     *        a new wrist position, where a freshly re-planted pen writes darker.
      */
     private fun drawAtom(
         canvas: Canvas,
@@ -638,13 +698,18 @@ class HandwritingRenderer(private val context: Context) {
         paint: Paint,
         config: RenderConfig,
         rng: Random,
-        fallbackTypeface: Typeface?
+        fallbackTypeface: Typeface?,
+        inkBoost: Float = 0f
     ) {
         val node = atom.node ?: MathNode.Text(atom.text.orEmpty(), atom.italic, atom.bold)
         val intensity = config.jitterIntensity.coerceIn(0f, 2f)
 
-        // A wander around a comfortable 232, clamped into the human band.
-        val pressure = 232f + (rng.nextFloat() - 0.5f) * 2f * PRESSURE_ALPHA_RANGE * intensity
+        // A wander around a comfortable 232, clamped into the human band, plus
+        // whatever extra pressure the wrist-shift cluster contributes at the
+        // start of a phrase.
+        val pressure = 232f +
+            (rng.nextFloat() - 0.5f) * 2f * PRESSURE_ALPHA_RANGE * intensity +
+            inkBoost
         val alpha = pressure.toInt().coerceIn(210, 255)
 
         if (alpha >= 252 || atom.width <= 0f) {
@@ -815,6 +880,24 @@ class HandwritingRenderer(private val context: Context) {
 
         /** Half-range of the per-atom ink alpha swing, around 232. */
         const val PRESSURE_ALPHA_RANGE = 12f
+
+        /** Fewest characters a hand writes before shifting its wrist. */
+        const val CLUSTER_MIN = 4
+
+        /** Extra characters folded into [CLUSTER_MIN], giving 4-7 per cluster. */
+        const val CLUSTER_SPAN = 4
+
+        /** Wrist micro-step horizontally, as a fraction of the text size (±5%). */
+        const val WRIST_X_STEP = 0.05f
+
+        /** Wrist micro-step vertically, as a fraction of the text size (±4.5%). */
+        const val WRIST_Y_STEP = 0.045f
+
+        /** Extra ink on the 1-2 characters that open a new stroke, in alpha units. */
+        const val PHRASE_HEAD_BOOST = 20f
+
+        /** Characters that make a writer lift the pen and restart the stroke. */
+        const val PUNCTUATION = "。，、；：！？.!?,;:…—\"'”’）】》〉"
 
         /** One full turn, used to advance the baseline drift phase. */
         const val TWO_PI = 6.2831855f

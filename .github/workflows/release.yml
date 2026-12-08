@@ -322,10 +322,18 @@ jobs:
           ls -lh app/build/outputs/apk/release/
 
       # ---------------------------------------------------------------------
-      # ABI splits are enabled in app/build.gradle.kts, so assembleRelease no
-      # longer emits a single app-release.apk — it emits one artifact per ABI:
-      #   app/build/outputs/apk/release/app-arm64-v8a-release.apk
-      #   app/build/outputs/apk/release/app-armeabi-v7a-release.apk
+      # ABI splits are enabled in app/build.gradle.kts, so assembleRelease does
+      # not emit a single app-release.apk — it emits three artifacts:
+      #   app/build/outputs/apk/release/app-arm64-v8a-release.apk     (~16 MB)
+      #   app/build/outputs/apk/release/app-armeabi-v7a-release.apk   (~15 MB)
+      #   app/build/outputs/apk/release/app-universal-release.apk     (all ABIs)
+      #
+      # v1.4.0: `isUniversalApk = true` brought the all-ABI package back, so
+      # the universal APK is renamed with the `all` label (not `universal`) to
+      # read clearly next to the two architecture-specific downloads:
+      #   MathHandwrite-<tag>-arm64-v8a-release.apk
+      #   MathHandwrite-<tag>-armeabi-v7a-release.apk
+      #   MathHandwrite-<tag>-all-release.apk        <- universal, any device
       # Every discovered APK is renamed, signature-verified, and hashed.
       # ---------------------------------------------------------------------
       - name: Collect, rename & verify signature
@@ -339,12 +347,12 @@ jobs:
           shopt -u nullglob
 
           if [ "${#SOURCES[@]}" -eq 0 ]; then
-            echo "::error file=$SRC_DIR::no split release APK was produced — ABI splits are enabled, expected app-<abi>-release.apk"
+            echo "::error file=$SRC_DIR::no split release APK was produced — ABI splits are enabled, expected app-<abi>-release.apk and app-universal-release.apk"
             ls -lR "$SRC_DIR" || true
             exit 1
           fi
 
-          echo "Discovered ${#SOURCES[@]} split release APK(s):"
+          echo "Discovered ${#SOURCES[@]} release APK(s):"
           printf '  %s\n' "${SOURCES[@]}"
 
           mkdir -p dist
@@ -356,6 +364,9 @@ jobs:
             | sort -V | tail -n 1 || true)"
 
           DIST_APKS=()
+          HAVE_ARM64=false
+          HAVE_ARMV7=false
+          HAVE_UNIVERSAL=false
 
           for SRC in "${SOURCES[@]}"; do
             BASE="$(basename "$SRC")"
@@ -368,9 +379,32 @@ jobs:
               exit 1
             fi
 
-            DEST="dist/MathHandwrite-${TAG_NAME}-${ABI}-release.apk"
+            # v1.4.0: the all-ABI package AGP names `app-universal-release.apk`
+            # is published under the `all` label, so downloads read
+            #   ...-arm64-v8a-release.apk / ...-armeabi-v7a-release.apk / ...-all-release.apk
+            # instead of a confusing `...-universal-release.apk`.
+            case "$ABI" in
+              universal)
+                LABEL="all"
+                HAVE_UNIVERSAL=true
+                ;;
+              arm64-v8a)
+                LABEL="arm64-v8a"
+                HAVE_ARM64=true
+                ;;
+              armeabi-v7a)
+                LABEL="armeabi-v7a"
+                HAVE_ARMV7=true
+                ;;
+              *)
+                LABEL="$ABI"
+                echo "::warning file=$SRC::unrecognised ABI '$ABI' — shipping it under its raw name"
+                ;;
+            esac
+
+            DEST="dist/MathHandwrite-${TAG_NAME}-${LABEL}-release.apk"
             cp "$SRC" "$DEST"
-            echo "::group::$BASE -> $DEST ($ABI)"
+            echo "::group::$BASE -> $DEST (abi=$ABI, label=$LABEL)"
 
             if [ -n "${APKSIGNER:-}" ] && [ -x "$APKSIGNER" ]; then
               echo "Verifying with $APKSIGNER"
@@ -385,7 +419,38 @@ jobs:
             DIST_APKS+=( "$DEST" )
           done
 
-          # One checksum file covering every ABI APK that will ship.
+          # v1.4.0 ships exactly three signed APKs: two slim ARM builds plus the
+          # universal one. A missing universal package means isUniversalApk was
+          # flipped back to false in app/build.gradle.kts — fail loudly rather
+          # than silently publishing a two-APK release.
+          MISSING=0
+          if [ "$HAVE_ARM64" != "true" ]; then
+            echo "::error file=$SRC_DIR::missing app-arm64-v8a-release.apk"
+            MISSING=1
+          fi
+          if [ "$HAVE_ARMV7" != "true" ]; then
+            echo "::error file=$SRC_DIR::missing app-armeabi-v7a-release.apk"
+            MISSING=1
+          fi
+          if [ "$HAVE_UNIVERSAL" != "true" ]; then
+            echo "::error file=$SRC_DIR::missing app-universal-release.apk — set isUniversalApk = true in app/build.gradle.kts"
+            MISSING=1
+          fi
+          if [ "$MISSING" -ne 0 ]; then
+            ls -lR "$SRC_DIR" || true
+            exit 1
+          fi
+
+          if [ "${#DIST_APKS[@]}" -ne 3 ]; then
+            echo "::error::expected 3 release APKs (arm64-v8a, armeabi-v7a, all), got ${#DIST_APKS[@]}"
+            exit 1
+          fi
+
+          echo "All 3 release APKs collected and signature-verified."
+
+          # One checksum file covering every APK that will ship — all three in
+          # v1.4.0 (arm64-v8a, armeabi-v7a, all), so `sha256sum -c` validates
+          # whichever download the user picked.
           (
             cd dist
             sha256sum *.apk > SHA256SUMS.txt
@@ -397,15 +462,28 @@ jobs:
             echo ""
             echo "### Release artifacts"
             echo ""
-            echo "| APK | size |"
-            echo "| --- | --- |"
+            echo "| APK | ABIs | size |"
+            echo "| --- | --- | --- |"
             for f in "${DIST_APKS[@]}"; do
-              echo "| \`$(basename "$f")\` | $(du -h "$f" | cut -f1) |"
+              base="$(basename "$f")"
+              case "$base" in
+                *-all-release.apk)        abis="arm64-v8a, armeabi-v7a, x86, x86_64" ;;
+                *-arm64-v8a-release.apk)  abis="arm64-v8a" ;;
+                *-armeabi-v7a-release.apk) abis="armeabi-v7a" ;;
+                *)                        abis="unknown" ;;
+              esac
+              echo "| \`$base\` | $abis | $(du -h "$f" | cut -f1) |"
             done
             echo ""
             echo "\`SHA256SUMS.txt\` covers all ${#DIST_APKS[@]} APK(s)."
+            echo ""
+            echo "The \`-all-\` APK is the **universal** build (every ABI, works on any"
+            echo "phone and on emulators). The two architecture-specific APKs are the"
+            echo "slim downloads for real devices."
           } >> "$GITHUB_STEP_SUMMARY"
 
+      # v1.4.0: dist/ holds three APKs (arm64-v8a, armeabi-v7a, all) plus the
+      # checksum file, so the artifact bundle carries every download variant.
       - name: Upload release APK artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -428,6 +506,28 @@ jobs:
 
           if [ "${#APKS[@]}" -eq 0 ]; then
             echo "::error::no APK found in dist/ — cannot publish a release"
+            exit 1
+          fi
+
+          if [ "${#APKS[@]}" -ne 3 ]; then
+            echo "::error::expected 3 APKs in dist/ (arm64-v8a, armeabi-v7a, all), found ${#APKS[@]}"
+            printf '  %s\n' "${APKS[@]}"
+            exit 1
+          fi
+
+          # Every APK that gets attached must have a matching checksum line, and
+          # vice versa — a stale SHA256SUMS.txt would make `sha256sum -c` fail
+          # for anyone verifying a download.
+          for apk in "${APKS[@]}"; do
+            base="$(basename "$apk")"
+            if ! grep -qF "  $base" dist/SHA256SUMS.txt; then
+              echo "::error file=dist/SHA256SUMS.txt::$base is not listed in the checksum file"
+              exit 1
+            fi
+          done
+          if [ "$(grep -c ' \+.*\.apk$' dist/SHA256SUMS.txt)" -ne "${#APKS[@]}" ]; then
+            echo "::error file=dist/SHA256SUMS.txt::checksum entry count does not match the ${#APKS[@]} APKs being published"
+            cat dist/SHA256SUMS.txt
             exit 1
           fi
 

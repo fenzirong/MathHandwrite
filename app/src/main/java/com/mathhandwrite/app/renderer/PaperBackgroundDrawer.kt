@@ -1,7 +1,10 @@
 package com.mathhandwrite.app.renderer
 
+import android.graphics.BlurMaskFilter
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.LinearGradient
+import android.graphics.MaskFilter
 import android.graphics.Paint
 import android.graphics.RadialGradient
 import android.graphics.Shader
@@ -36,6 +39,30 @@ object PaperBackgroundDrawer {
     private const val RULE_EXAM = 0xFFC2CBD6.toInt()
     private const val HEADER_INK = 0xFF7C8794.toInt()
 
+    // Fibre tints -----------------------------------------------------------
+    /** Warm cellulose tone: the amber half of a paper's fibre network. */
+    private const val PULP_WARM = 0xFF7A6B55.toInt()
+
+    /** Cool cellulose tone, from the optical brighteners in the pulp. */
+    private const val PULP_COOL = 0xFF6C7A86.toInt()
+
+    // Binding physics -------------------------------------------------------
+    /**
+     * Spine shadow tint at the crease itself: `0x22` black, fading to fully
+     * transparent by [BINDING_GUTTER_RATIO]. That is the soft, never-black
+     * penumbra of a sheet curving into the binding of an open notebook.
+     */
+    private const val BINDING_SHADOW_EDGE = 0x22000000.toInt()
+
+    /** Spine shadow spans this fraction of the page width. */
+    private const val BINDING_GUTTER_RATIO = 0.04f
+
+    /** How far one ruled line's printed density may wander around its nominal alpha. */
+    private const val RULE_ALPHA_SWING = 22f
+
+    /** Vertical registration drift of a printed rule, in px. Sub-pixel on purpose. */
+    private const val RULE_REGISTRATION_DRIFT = 0.45f
+
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
 
     /**
@@ -62,6 +89,18 @@ object PaperBackgroundDrawer {
 
         val safeLine = if (lineHeightPx.isFinite() && lineHeightPx > 4f) lineHeightPx else 64f
 
+        // Printed rules get a hair of blur at very low alpha: real ink spreads a
+        // fraction of a pixel into the paper, which is exactly the difference
+        // between "rule drawn by a graphics API" and "rule printed on paper".
+        // BlurMaskFilter is a software-canvas feature; our canvas is always a
+        // Bitmap, and any device that refuses it simply gets sharp rules back.
+        val ruleSoftener: MaskFilter? = if (config.paperTextureEnabled) {
+            runCatching { BlurMaskFilter(0.7f, BlurMaskFilter.Blur.NORMAL) as MaskFilter }
+                .getOrNull()
+        } else {
+            null
+        }
+
         paint.reset()
         paint.isAntiAlias = true
         paint.style = Paint.Style.FILL
@@ -70,14 +109,22 @@ object PaperBackgroundDrawer {
 
         when (config.paperStyle) {
             PaperStyle.BLANK -> drawBlank(canvas, width, height)
-            PaperStyle.LINED -> drawLined(canvas, width, height, safeLine)
-            PaperStyle.GRID -> drawGrid(canvas, width, height, safeLine)
-            PaperStyle.EXAM -> drawExam(canvas, width, height, safeLine, pageIndex)
-            PaperStyle.WARM_CREAM -> drawWarmCream(canvas, width, height, safeLine)
+            PaperStyle.LINED -> drawLined(canvas, width, height, safeLine, rng, ruleSoftener)
+            PaperStyle.GRID -> drawGrid(canvas, width, height, safeLine, rng, ruleSoftener)
+            PaperStyle.EXAM ->
+                drawExam(canvas, width, height, safeLine, pageIndex, rng, ruleSoftener)
+            PaperStyle.WARM_CREAM ->
+                drawWarmCream(canvas, width, height, safeLine, rng, ruleSoftener)
         }
 
         if (config.paperTextureEnabled) {
             drawGrain(canvas, width, height, rng)
+            // The binding shadow sits *over* the fibre grain: the sheet's own
+            // texture is inside the paper, the spine shadow is the shape of the
+            // paper blocking the light.
+            if (config.paperStyle != PaperStyle.BLANK) {
+                drawBindingShadow(canvas, width, height)
+            }
             drawVignette(canvas, width, height)
         }
     }
@@ -97,7 +144,14 @@ object PaperBackgroundDrawer {
         paint.alpha = 255
     }
 
-    private fun drawLined(canvas: Canvas, width: Float, height: Float, lineHeight: Float) {
+    private fun drawLined(
+        canvas: Canvas,
+        width: Float,
+        height: Float,
+        lineHeight: Float,
+        rng: Random,
+        softener: MaskFilter?
+    ) {
         canvas.drawColor(PAPER_WHITE)
 
         val marginX = width * 0.095f
@@ -107,11 +161,21 @@ object PaperBackgroundDrawer {
         paint.style = Paint.Style.STROKE
         paint.strokeWidth = max(1.1f, lineHeight * 0.02f)
         paint.color = RULE_BLUE_GRAY
-        paint.alpha = 118
 
         var y = top
         while (y <= height - top * 0.4f) {
-            canvas.drawLine(marginX - lineHeight * 0.12f, y, width - marginX * 0.55f, y, paint)
+            // Each rule is printed by a different pass of the same machine, so
+            // no two neighbours share exactly the same ink density.
+            drawPrintedRule(
+                canvas,
+                marginX - lineHeight * 0.12f,
+                y,
+                width - marginX * 0.55f,
+                y,
+                118,
+                rng,
+                softener
+            )
             y += lineHeight
         }
 
@@ -122,10 +186,18 @@ object PaperBackgroundDrawer {
         canvas.drawLine(marginX, top - lineHeight * 0.5f, marginX, height - top * 0.3f, paint)
 
         paint.alpha = 255
+        paint.maskFilter = null
         paint.style = Paint.Style.FILL
     }
 
-    private fun drawGrid(canvas: Canvas, width: Float, height: Float, lineHeight: Float) {
+    private fun drawGrid(
+        canvas: Canvas,
+        width: Float,
+        height: Float,
+        lineHeight: Float,
+        rng: Random,
+        softener: MaskFilter?
+    ) {
         canvas.drawColor(PAPER_GRID_BASE)
 
         val cell = max(20f, lineHeight * 0.5f)
@@ -136,39 +208,43 @@ object PaperBackgroundDrawer {
         paint.style = Paint.Style.STROKE
         paint.strokeWidth = max(1f, cell * 0.018f)
 
-        // Minor grid.
+        // Minor grid. Density wanders line by line: a printed grid is never a
+        // mathematically uniform raster once the paper has absorbed the ink.
         paint.color = RULE_GRID
-        paint.alpha = 92
         var x = inset
         while (x <= right) {
-            canvas.drawLine(x, inset, x, bottom, paint)
+            drawPrintedRule(canvas, x, inset, x, bottom, 92, rng, null)
             x += cell
         }
         var y = inset
         while (y <= bottom) {
-            canvas.drawLine(inset, y, right, y, paint)
+            drawPrintedRule(canvas, inset, y, right, y, 92, rng, null)
             y += cell
         }
 
         // Every fifth line slightly stronger, like real graph paper.
-        paint.alpha = 150
         paint.strokeWidth = max(1.3f, cell * 0.026f)
         x = inset
         var column = 0
         while (x <= right) {
-            if (column % 5 == 0) canvas.drawLine(x, inset, x, bottom, paint)
+            if (column % 5 == 0) {
+                drawPrintedRule(canvas, x, inset, x, bottom, 150, rng, softener)
+            }
             x += cell
             column++
         }
         y = inset
         var row = 0
         while (y <= bottom) {
-            if (row % 5 == 0) canvas.drawLine(inset, y, right, y, paint)
+            if (row % 5 == 0) {
+                drawPrintedRule(canvas, inset, y, right, y, 150, rng, softener)
+            }
             y += cell
             row++
         }
 
         paint.alpha = 255
+        paint.maskFilter = null
         paint.style = Paint.Style.FILL
     }
 
@@ -177,7 +253,9 @@ object PaperBackgroundDrawer {
         width: Float,
         height: Float,
         lineHeight: Float,
-        pageIndex: Int
+        pageIndex: Int,
+        rng: Random,
+        softener: MaskFilter?
     ) {
         canvas.drawColor(PAPER_EXAM)
 
@@ -218,35 +296,44 @@ object PaperBackgroundDrawer {
         paint.style = Paint.Style.STROKE
         paint.strokeWidth = max(1.6f, lineHeight * 0.03f)
         paint.color = RULE_EXAM
-        paint.alpha = 190
-        canvas.drawLine(marginX * 0.6f, dividerY, width - marginX * 0.6f, dividerY, paint)
+        drawPrintedRule(
+            canvas,
+            marginX * 0.6f, dividerY,
+            width - marginX * 0.6f, dividerY,
+            190, rng, softener
+        )
 
         // Clean ruled writing area below the header.
         paint.strokeWidth = max(1f, lineHeight * 0.016f)
         paint.color = RULE_EXAM
-        paint.alpha = 105
         var y = dividerY + lineHeight * 0.9f
         while (y <= height - lineHeight * 0.5f) {
-            canvas.drawLine(marginX, y, width - marginX, y, paint)
+            drawPrintedRule(canvas, marginX, y, width - marginX, y, 105, rng, softener)
             y += lineHeight
         }
 
         // Left border rule, giving the answer sheet a stitched binding edge.
-        paint.alpha = 150
         paint.strokeWidth = max(1.4f, lineHeight * 0.022f)
-        canvas.drawLine(
-            marginX * 0.62f,
-            headerTop * 0.55f,
-            marginX * 0.62f,
-            height - lineHeight * 0.35f,
-            paint
+        drawPrintedRule(
+            canvas,
+            marginX * 0.62f, headerTop * 0.55f,
+            marginX * 0.62f, height - lineHeight * 0.35f,
+            150, rng, softener
         )
 
         paint.alpha = 255
+        paint.maskFilter = null
         paint.style = Paint.Style.FILL
     }
 
-    private fun drawWarmCream(canvas: Canvas, width: Float, height: Float, lineHeight: Float) {
+    private fun drawWarmCream(
+        canvas: Canvas,
+        width: Float,
+        height: Float,
+        lineHeight: Float,
+        rng: Random,
+        softener: MaskFilter?
+    ) {
         canvas.drawColor(PAPER_CREAM)
 
         val marginX = width * 0.085f
@@ -255,15 +342,20 @@ object PaperBackgroundDrawer {
         paint.style = Paint.Style.STROKE
         paint.strokeWidth = max(1f, lineHeight * 0.018f)
         paint.color = RULE_CREAM
-        paint.alpha = 105
 
         var y = top
         while (y <= height - top * 0.4f) {
-            canvas.drawLine(marginX, y, width - marginX * 0.55f, y, paint)
+            drawPrintedRule(
+                canvas,
+                marginX, y,
+                width - marginX * 0.55f, y,
+                105, rng, softener
+            )
             y += lineHeight
         }
 
         paint.alpha = 255
+        paint.maskFilter = null
         paint.style = Paint.Style.FILL
     }
 
@@ -291,7 +383,7 @@ object PaperBackgroundDrawer {
             i++
         }
 
-        // Faint horizontal fibre streaks, like laid paper.
+        // A few long laid-paper streaks, then the dense short fibre network.
         val streakCount = 26 + rng.nextInt(0, 18)
         paint.style = Paint.Style.STROKE
         paint.strokeWidth = 0.8f
@@ -308,7 +400,49 @@ object PaperBackgroundDrawer {
             i++
         }
 
+        drawPulpFibers(canvas, width, height, rng)
+
         paint.alpha = 255
+        paint.style = Paint.Style.FILL
+    }
+
+    /**
+     * Cellulose fibre network.
+     *
+     * A sheet of paper is a felted mat of wood fibres, not a solid fill. Up close
+     * you see hundreds of short, almost invisible strands lying mostly flat but
+     * never perfectly horizontal, half of them warmer (lignin) and half cooler
+     * (optical brightener). Each one is drawn at alpha 8-16, so no single fibre
+     * is ever identifiable — only the aggregate reads as *touchable paper*.
+     */
+    private fun drawPulpFibers(canvas: Canvas, width: Float, height: Float, rng: Random) {
+        // Density tracks page area so a thumbnail stays clean and an A4 sheet
+        // gets the full 180-260 strands.
+        val fiberCount = ((width * height) / 8400f).toInt().coerceIn(180, 260)
+
+        paint.style = Paint.Style.STROKE
+        paint.strokeCap = Paint.Cap.ROUND
+        paint.maskFilter = null
+
+        var i = 0
+        while (i < fiberCount) {
+            val px = rng.nextFloat() * width
+            val py = rng.nextFloat() * height
+            val length = 12f + rng.nextFloat() * 23f                 // 12..35px
+            val tilt = (rng.nextFloat() - 0.5f) * 0.42f              // gentle diagonal
+            val warm = rng.nextFloat() < 0.62f
+
+            paint.color = if (warm) PULP_WARM else PULP_COOL
+            paint.alpha = 8 + rng.nextInt(0, 9)                      // 8..16
+            paint.strokeWidth = 0.8f + rng.nextFloat() * 0.6f        // 0.8..1.4px
+
+            canvas.drawLine(px, py, px + length, py + length * tilt, paint)
+            i++
+        }
+
+        paint.alpha = 255
+        paint.strokeCap = Paint.Cap.BUTT
+        paint.strokeWidth = 1f
         paint.style = Paint.Style.FILL
     }
 
@@ -345,6 +479,107 @@ object PaperBackgroundDrawer {
         canvas.drawRect(0f, 0f, width, height, paint)
 
         paint.shader = null
+    }
+
+    /**
+     * Open-notebook binding shadow.
+     *
+     * A real notebook page is not a flat rectangle: near the spine the sheet
+     * curves away from the reader, so it intercepts less light and darkens over
+     * the first few percent of the width. A single horizontal gradient running
+     * `0x22 -> 0x00` across [BINDING_GUTTER_RATIO] of the page reproduces that
+     * penumbra in one draw call; the faint white band just right of the crease
+     * is the paper turning back up towards the light, which is what makes the
+     * shadow read as *curvature* rather than as a dirty edge.
+     */
+    private fun drawBindingShadow(canvas: Canvas, width: Float, height: Float) {
+        val gutter = width * BINDING_GUTTER_RATIO
+        if (gutter <= 0f || height <= 0f) return
+
+        paint.reset()
+        paint.isAntiAlias = true
+        paint.style = Paint.Style.FILL
+        paint.maskFilter = null
+        paint.alpha = 255
+
+        // Dark into the binding, then out to nothing at the crease's far side.
+        paint.shader = LinearGradient(
+            0f, 0f, gutter, 0f,
+            intArrayOf(BINDING_SHADOW_EDGE, 0x17000000, 0x07000000, Color.TRANSPARENT),
+            floatArrayOf(0f, 0.30f, 0.64f, 1f),
+            Shader.TileMode.CLAMP
+        )
+        canvas.drawRect(0f, 0f, gutter, height, paint)
+
+        // The sheet flattening back out catches a sliver of light.
+        paint.shader = LinearGradient(
+            gutter, 0f, gutter * 1.9f, 0f,
+            intArrayOf(0x0CFFFFFF, Color.TRANSPARENT),
+            floatArrayOf(0f, 1f),
+            Shader.TileMode.CLAMP
+        )
+        canvas.drawRect(gutter, 0f, gutter * 1.9f, height, paint)
+
+        paint.shader = null
+        paint.alpha = 255
+        paint.style = Paint.Style.FILL
+    }
+
+    /**
+     * One printed rule, with the density and registration imprecision of a real
+     * printing plate.
+     *
+     * Three things wander line by line:
+     *  - **ink density** — ±[RULE_ALPHA_SWING] around [baseAlpha]: a printing
+     *    roll never lays down the same film twice;
+     *  - **stroke weight** — ±10%: a worn plate thickens where the paper has
+     *    abraded it;
+     *  - **registration** — ±[RULE_REGISTRATION_DRIFT]/2 px, sub-pixel but
+     *    enough that no two neighbouring rules are mathematically identical.
+     *
+     * When [softener] is present the same rule is restamped underneath at a
+     * fraction of the alpha through a sub-pixel blur. That faint feather is ink
+     * wicking into the fibre, and it is the difference between a rule that was
+     * *printed on* the sheet and a rule the API drew on top of it.
+     */
+    private fun drawPrintedRule(
+        canvas: Canvas,
+        startX: Float,
+        startY: Float,
+        endX: Float,
+        endY: Float,
+        baseAlpha: Int,
+        rng: Random,
+        softener: MaskFilter?
+    ) {
+        val savedStyle = paint.style
+        val savedWidth = paint.strokeWidth
+        val density = inkDensity(baseAlpha, rng)
+
+        paint.style = Paint.Style.STROKE
+        paint.maskFilter = null
+        paint.strokeWidth = (savedWidth * (0.90f + rng.nextFloat() * 0.20f)).coerceAtLeast(0.6f)
+        paint.alpha = density
+
+        val drift = (rng.nextFloat() - 0.5f) * RULE_REGISTRATION_DRIFT
+        canvas.drawLine(startX, startY + drift, endX, endY + drift, paint)
+
+        if (softener != null) {
+            paint.maskFilter = softener
+            paint.alpha = (density * 0.22f).toInt().coerceIn(6, 72)
+            canvas.drawLine(startX, startY + drift, endX, endY + drift, paint)
+            paint.maskFilter = null
+        }
+
+        paint.alpha = 255
+        paint.strokeWidth = savedWidth
+        paint.style = savedStyle
+    }
+
+    /** Ink density for one printed line: [baseAlpha] ± half of [RULE_ALPHA_SWING]. */
+    private fun inkDensity(baseAlpha: Int, rng: Random): Int {
+        val swing = (RULE_ALPHA_SWING * (rng.nextFloat() - 0.5f)).toInt()
+        return (baseAlpha + swing).coerceIn(18, 255)
     }
 
     // ------------------------------------------------------------------

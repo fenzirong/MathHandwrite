@@ -1,6 +1,8 @@
 package com.mathhandwrite.app.renderer
 
+import android.graphics.BlurMaskFilter
 import android.graphics.Canvas
+import android.graphics.MaskFilter
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.Typeface
@@ -58,6 +60,62 @@ object MathLayoutEngine {
 
     /** Lateral ghost-stroke offset that reads as a second pen press. */
     private const val BOLD_PRESS_OFFSET_PX = 0.45f
+
+    // --- ink / aspect physics -------------------------------------------
+
+    /**
+     * Independent per-glyph **width** swing: ±5% of the letterform.
+     *
+     * Real handwriting never scales a letterform uniformly — a hurried `m` is
+     * often wide and short, the next one narrow and tall, because the wrist
+     * rotates slightly differently on every stroke. This is the horizontal half
+     * of that variation, applied through [Paint.setTextScaleX].
+     */
+    private const val WIDTH_SCALE_SWING = 0.10f
+
+    /** Independent per-glyph **height** swing: ±5%, the vertical half. */
+    private const val HEIGHT_SCALE_SWING = 0.10f
+
+    /** Ink soak into the fibre only becomes visible past this jitter intensity. */
+    private const val INK_BLEED_MIN_INTENSITY = 0.25f
+
+    /**
+     * Alpha of the halo the ink pushes into the surrounding paper fibre.
+     *
+     * At 38/255 this is invisible as a shape and only ever reads as the glyph
+     * having a *soft edge*, which is precisely how gel ink behaves on uncoated
+     * paper. A hard-edged, fully opaque glyph is the single biggest "this was
+     * rendered by a computer" tell.
+     */
+    private const val INK_BLEED_ALPHA = 38
+
+    /**
+     * Deterministic fallback: when the platform refuses [BlurMaskFilter], the
+     * halo becomes a 0.35px offset low-alpha restamp — same visual role, no
+     * blur dependency.
+     */
+    private const val INK_SOAK_OFFSET = 0.35f
+
+    /** Pen entry/exit overshoot on a hand-drawn rule, in px. */
+    private const val STROKE_OVERSHOOT_MIN = 2f
+    private const val STROKE_OVERSHOOT_MAX = 4f
+
+    /** Nib-pressure swing on drawn strokes: ±14% of the nominal stroke width. */
+    private const val STROKE_PRESSURE_SWING = 0.28f
+
+    /**
+     * Soft 0.45px mask for the ink-absorption halo.
+     *
+     * Built once and reused for every glyph. Construction is wrapped in
+     * [runCatching] because a plain-JVM unit-test stub of `android.graphics`
+     * throws from the constructor; when that happens this stays `null` and the
+     * engine silently falls back to the 0.35px soak pass, so output never depends
+     * on whether a real Skia backend is present.
+     */
+    private val inkBleedFilter: MaskFilter? by lazy {
+        runCatching { BlurMaskFilter(0.45f, BlurMaskFilter.Blur.SOLID) as MaskFilter }
+            .getOrNull()
+    }
 
     // Paths are allocated per drawing helper rather than shared on the object,
     // so concurrent renders on different threads cannot corrupt each other.
@@ -430,6 +488,9 @@ object MathLayoutEngine {
         val runSize = if (bold) size * BOLD_SIZE_BUMP else size
         paint.textSize = runSize
         paint.textSkewX = if (italic) -0.18f else 0f
+        // Measurement is always taken at the nominal aspect ratio: the per-glyph
+        // width/height swing is a *drawing* effect and must never move a box.
+        paint.textScaleX = 1f
         paint.isFakeBoldText = false
 
         val primaryTypeface = paint.typeface
@@ -463,6 +524,13 @@ object MathLayoutEngine {
      *  - a baseline bounce of ±4.5% of the size ([BASELINE_BOUNCE]);
      *  - a horizontal tracking rhythm of ±3.5% of the advance
      *    ([TRACKING_RHYTHM]);
+     *  - **independent** width and height swing of ±5% each
+     *    ([WIDTH_SCALE_SWING], [HEIGHT_SCALE_SWING]) — a hand never applies one
+     *    uniform scale factor, so a character can be wide and short or narrow
+     *    and tall;
+     *  - an ink-absorption halo past [INK_BLEED_MIN_INTENSITY]: a 0.45px
+     *    blurred under-pass at alpha [INK_BLEED_ALPHA], or a 0.35px offset
+     *    restamp when no [BlurMaskFilter] is available;
      *  - an ink alpha between 215 and 255.
      *
      * Bold is expressed as a 4% size bump plus a 0.45px pen double-press instead
@@ -486,11 +554,13 @@ object MathLayoutEngine {
         if (text.isEmpty()) return
         val runSize = if (bold) size * BOLD_SIZE_BUMP else size
         paint.textSize = runSize
+        paint.textScaleX = 1f
         paint.style = Paint.Style.FILL
         paint.textAlign = Paint.Align.LEFT
         paint.isFakeBoldText = false
         paint.shader = null
         paint.pathEffect = null
+        paint.maskFilter = null
 
         // Advances are taken at the nominal run size so the pen cursor never
         // walks away from the box that measureRun() reserved.
@@ -499,6 +569,10 @@ object MathLayoutEngine {
 
         val primaryTypeface = paint.typeface
         val baseSkew = if (italic) -0.18f else -0.04f * jitter
+        // Ink only soaks into the paper once the pen is behaving like a hand;
+        // at zero jitter the caller is asking for mechanical output.
+        val bleed = if (jitter >= INK_BLEED_MIN_INTENSITY) inkBleedFilter else null
+        val soaking = jitter >= INK_BLEED_MIN_INTENSITY
         var cursor = x
 
         for (i in text.indices) {
@@ -515,7 +589,19 @@ object MathLayoutEngine {
                 .coerceAtLeast(1f)
             paint.textSize = charSize
             paint.textSkewX = baseSkew + (rng.nextFloat() - 0.5f) * SKEW_SWING * jitter
-            paint.alpha = 215 + rng.nextInt(0, 41)
+
+            // Width and height are jittered *independently*: paint.textScaleX
+            // stretches the letterform horizontally, the canvas scale below
+            // stretches it vertically. A real hand never applies one uniform
+            // scale factor to every character it writes.
+            val widthScale = (1f + (rng.nextFloat() - 0.5f) * WIDTH_SCALE_SWING * jitter)
+                .coerceIn(0.78f, 1.22f)
+            val heightScale = (1f + (rng.nextFloat() - 0.5f) * HEIGHT_SCALE_SWING * jitter)
+                .coerceIn(0.78f, 1.22f)
+            paint.textScaleX = widthScale
+
+            val inkAlpha = 215 + rng.nextInt(0, 41)
+            paint.alpha = inkAlpha
 
             val dx = (rng.nextFloat() - 0.5f) * advance * TRACKING_RHYTHM * jitter
             val dy = (rng.nextFloat() - 0.5f) * runSize * BASELINE_BOUNCE * jitter
@@ -524,9 +610,33 @@ object MathLayoutEngine {
             val glyph = ch.toString()
             val glyphX = cursor + dx
             val glyphY = baselineY + dy
+            val pivotX = glyphX + advance / 2f
 
             canvas.save()
-            if (abs(angle) > 0.01f) canvas.rotate(angle, glyphX + advance / 2f, glyphY)
+            if (abs(angle) > 0.01f) canvas.rotate(angle, pivotX, glyphY)
+            if (abs(heightScale - 1f) > 0.004f) canvas.scale(1f, heightScale, pivotX, glyphY)
+
+            if (soaking) {
+                // Ink sits *inside* the paper fibre before the nib's opaque core
+                // lands on top. BlurMaskFilter gives a true feathered edge; if the
+                // platform has none, a 0.35px offset restamp does the same job.
+                if (bleed != null) {
+                    paint.alpha = INK_BLEED_ALPHA
+                    paint.maskFilter = bleed
+                    canvas.drawText(glyph, glyphX, glyphY, paint)
+                    paint.maskFilter = null
+                } else {
+                    paint.alpha = INK_BLEED_ALPHA
+                    canvas.drawText(
+                        glyph,
+                        glyphX + INK_SOAK_OFFSET,
+                        glyphY + INK_SOAK_OFFSET * 0.5f,
+                        paint
+                    )
+                }
+                paint.alpha = inkAlpha
+            }
+
             canvas.drawText(glyph, glyphX, glyphY, paint)
             if (bold) {
                 // Second press of the pen: a faint 0.45px ghost stroke reads as
@@ -548,6 +658,8 @@ object MathLayoutEngine {
         paint.alpha = 255
         paint.isFakeBoldText = false
         paint.textSkewX = 0f
+        paint.textScaleX = 1f
+        paint.maskFilter = null
         paint.textSize = size
     }
 
@@ -609,18 +721,41 @@ object MathLayoutEngine {
         jitter: Float,
         rng: Random
     ) {
-        val startX = x
-        val endX = x + layout.width
+        // Pen entry/exit overshoot: the nib lands a little before the visual
+        // start of the bar and lifts a little after its end. On a fraction bar
+        // that 2..4px of slop is the clearest "drawn by hand" cue there is.
+        val overshoot = strokeOvershoot(rng)
+        val startX = x - overshoot * 0.55f
+        val endX = x + layout.width + overshoot * 0.75f
         val barY = baselineY + layout.barY
         val wobble = (rng.nextFloat() - 0.5f) * 2.2f * jitter
         val midX = (startX + endX) / 2f
 
-        beginStroke(paint, max(1.4f, layout.width * 0.012f + 1.1f), 236)
+        val nominal = max(1.4f, layout.width * 0.012f + 1.1f)
+        val pressure = penPressure(rng, jitter)
+
+        beginStroke(paint, nominal * pressure, 236)
         val path = Path()
         path.reset()
         path.moveTo(startX, barY + wobble * 0.4f)
         path.quadTo(midX, barY + wobble, endX, barY - wobble * 0.35f)
         canvas.drawPath(path, paint)
+
+        // The nib digs in through the middle of the stroke: a short, slightly
+        // wider and slightly darker re-pass reads as pressure, not as a second
+        // line, and it fades naturally into the ends.
+        if (jitter > 0.05f) {
+            beginStroke(paint, nominal * pressure * 1.30f, 202)
+            val swell = Path()
+            swell.reset()
+            swell.moveTo(startX + (endX - startX) * 0.26f, barY + wobble * 0.26f)
+            swell.quadTo(
+                midX, barY + wobble * 0.94f,
+                startX + (endX - startX) * 0.72f, barY - wobble * 0.16f
+            )
+            canvas.drawPath(swell, paint)
+        }
+
         paint.alpha = 255
     }
 
@@ -686,25 +821,45 @@ object MathLayoutEngine {
     ) {
         val height = max(layout.radicandMetrics.height, base)
         val strokeWidth = max(1.6f, height * 0.028f)
-        beginStroke(paint, strokeWidth, 238)
+        val pressure = penPressure(rng, jitter)
+        beginStroke(paint, strokeWidth * pressure, 238)
 
         val barY = baselineY + layout.barY
         val notchBottom = baselineY + layout.radicandMetrics.descent * 0.55f
         val midX = x + layout.hookWidth * 0.42f
         val topX = x + layout.hookWidth
         val wobble = (rng.nextFloat() - 0.5f) * 1.8f * jitter
-        val endX = x + layout.width
+        // The nib comes down slightly above/before the geometric corner and
+        // trails slightly past the far end of the roof.
+        val overshoot = strokeOvershoot(rng)
+        val endX = x + layout.width + overshoot * 0.30f
+
+        val leadX = x + layout.hookWidth * 0.06f
+        val leadY = barY + height * 0.52f
 
         val path = Path()
         path.reset()
         // Lead-in stroke, the V notch, then the roof bar.
-        path.moveTo(x + layout.hookWidth * 0.06f, barY + height * 0.52f)
+        path.moveTo(leadX - overshoot * 0.40f, leadY - overshoot * 0.30f)
         path.lineTo(midX, notchBottom + wobble)
         path.lineTo(topX - layout.hookWidth * 0.10f, barY - wobble * 0.5f)
         path.lineTo(endX - base * 0.10f, barY)
         canvas.drawPath(path, paint)
 
-        // Small overshoot tick at the roof end, as a pen would leave behind.
+        // The descending notch is where the nib bears down hardest: a short
+        // thicker re-pass along that leg reads as pressure build-up.
+        if (jitter > 0.05f) {
+            beginStroke(paint, strokeWidth * pressure * 1.32f, 214)
+            val press = Path()
+            press.reset()
+            press.moveTo(leadX + (midX - leadX) * 0.42f, leadY + (notchBottom - leadY) * 0.32f)
+            press.lineTo(midX, notchBottom + wobble)
+            canvas.drawPath(press, paint)
+        }
+
+        // Small overshoot tick at the roof end, as a pen would leave behind. The
+        // nib is already lifting, so this stroke is a touch lighter and thinner.
+        beginStroke(paint, strokeWidth * pressure * 0.92f, 232)
         path.reset()
         path.moveTo(endX - base * 0.10f, barY)
         path.lineTo(endX, barY + height * 0.02f)
@@ -932,13 +1087,18 @@ object MathLayoutEngine {
         val width = delimiterWidth(delim, height, base)
         if (width <= 0f) return
 
-        val top = centerY - height / 2f
-        val bottom = centerY + height / 2f
+        // Pen-entry overshoot: the nib touches down before the bracket's
+        // geometric top and lifts after its bottom, so no delimiter is ever a
+        // mathematically perfect arc or spine.
+        val overshoot = strokeOvershoot(rng)
+        val top = centerY - height / 2f - overshoot
+        val bottom = centerY + height / 2f + overshoot
         val midY = centerY
         val strokeWidth = max(1.5f, height * 0.030f)
+        val pressure = penPressure(rng, jitter)
         val wob = (rng.nextFloat() - 0.5f) * 2.4f * jitter
 
-        beginStroke(paint, strokeWidth, 240)
+        beginStroke(paint, strokeWidth * pressure, 240)
 
         val path = Path()
         when (delim) {
@@ -1017,6 +1177,23 @@ object MathLayoutEngine {
                 path.lineTo(backX, bottom)
                 canvas.drawPath(path, paint)
             }
+        }
+
+        // Pressure builds through the middle of the bracket, where the nib sits
+        // deepest in the paper. Re-stroking the same path inside a clip band
+        // gives every delimiter shape (paren, bracket, brace, bar, angle) the
+        // same natural weight profile for the cost of one extra draw.
+        if (jitter > 0.05f) {
+            canvas.save()
+            canvas.clipRect(
+                x - width,
+                centerY - height * 0.16f,
+                x + width * 2f,
+                centerY + height * 0.16f
+            )
+            beginStroke(paint, strokeWidth * pressure * 1.24f, 208)
+            canvas.drawPath(path, paint)
+            canvas.restore()
         }
 
         paint.alpha = 255
@@ -1280,9 +1457,27 @@ object MathLayoutEngine {
         paint.alpha = alpha
         paint.shader = null
         paint.pathEffect = null
+        paint.maskFilter = null
         paint.isFakeBoldText = false
         paint.textSkewX = 0f
+        paint.textScaleX = 1f
     }
+
+    /**
+     * Nib pressure for one hand-drawn stroke.
+     *
+     * A gel pen on paper is never a constant-width beam: pressure builds as the
+     * nib bites and eases as the hand lifts. Returns a multiplier around 1.0 of
+     * ±[STROKE_PRESSURE_SWING]/2, scaled by the caller's jitter so a mechanical
+     * render still produces mechanically even strokes.
+     */
+    private fun penPressure(rng: Random, jitter: Float): Float =
+        (1f + (rng.nextFloat() - 0.5f) * STROKE_PRESSURE_SWING * jitter)
+            .coerceIn(0.62f, 1.50f)
+
+    /** Pen-down/pen-up overshoot for a drawn rule: 2..4px. */
+    private fun strokeOvershoot(rng: Random): Float =
+        STROKE_OVERSHOOT_MIN + rng.nextFloat() * (STROKE_OVERSHOOT_MAX - STROKE_OVERSHOOT_MIN)
 
     private fun beginFill(paint: Paint, alpha: Int) {
         paint.style = Paint.Style.FILL
@@ -1294,6 +1489,8 @@ object MathLayoutEngine {
     private class PaintState(
         val textSize: Float,
         val textSkewX: Float,
+        /** Horizontal glyph aspect; the per-glyph width jitter mutates it. */
+        val textScaleX: Float,
         val textAlign: Paint.Align,
         val style: Paint.Style,
         val strokeWidth: Float,
@@ -1302,12 +1499,14 @@ object MathLayoutEngine {
         val alpha: Int,
         val fakeBold: Boolean,
         val antialias: Boolean,
+        val maskFilter: MaskFilter?,
         val typeface: Typeface?
     )
 
     private fun capture(paint: Paint): PaintState = PaintState(
         textSize = paint.textSize,
         textSkewX = paint.textSkewX,
+        textScaleX = paint.textScaleX,
         textAlign = paint.textAlign,
         style = paint.style,
         strokeWidth = paint.strokeWidth,
@@ -1316,6 +1515,9 @@ object MathLayoutEngine {
         alpha = paint.alpha,
         fakeBold = paint.isFakeBoldText,
         antialias = paint.isAntiAlias,
+        // The ink-bleed halo installs a mask filter mid-run; a failed draw must
+        // never leave a blur attached to the caller's paint.
+        maskFilter = paint.maskFilter,
         // Per-glyph CJK switching mutates the typeface mid-run; remember it so a
         // failure can never leak a fallback face into the caller's paint.
         typeface = paint.typeface
@@ -1324,6 +1526,7 @@ object MathLayoutEngine {
     private fun restore(paint: Paint, state: PaintState) {
         paint.textSize = state.textSize
         paint.textSkewX = state.textSkewX
+        paint.textScaleX = state.textScaleX
         paint.textAlign = state.textAlign
         paint.style = state.style
         paint.strokeWidth = state.strokeWidth
@@ -1332,6 +1535,7 @@ object MathLayoutEngine {
         paint.alpha = state.alpha
         paint.isFakeBoldText = state.fakeBold
         paint.isAntiAlias = state.antialias
+        paint.maskFilter = state.maskFilter
         paint.typeface = state.typeface
     }
 }
