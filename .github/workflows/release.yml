@@ -226,17 +226,19 @@ jobs:
           FONT_DIR="app/src/main/assets/fonts"
           mkdir -p "$FONT_DIR"
 
-          # v1.2.0 ships three authentic Chinese pen-handwriting families plus
-          # Caveat for Latin text. All four .ttf files are committed directly
-          # under app/src/main/assets/fonts/, so the presence check below hits
-          # on the first file and CI never needs the network. The download
-          # fallbacks only matter for a sparse checkout or a cleaned workdir.
-          YOZAI="$FONT_DIR/Yozai-Regular.ttf"
-          XIAOLAI="$FONT_DIR/XiaolaiSC-Regular.ttf"
+          # v1.5.1 ships three authentic Chinese student-handwriting families
+          # (StudentHand / LongCang / JasonHandwriting) plus Caveat for Latin
+          # text. All four .ttf files are committed directly under
+          # app/src/main/assets/fonts/, so the `[ -s "$dest" ]` guard inside
+          # fetch_font below hits on the committed file and CI never needs the
+          # network. The download fallbacks only matter for a sparse checkout
+          # or a cleaned workdir.
+          STUDENT="$FONT_DIR/StudentHand-Regular.ttf"
+          LONGCANG="$FONT_DIR/LongCang-Regular.ttf"
           JASON="$FONT_DIR/JasonHandwriting-Regular.ttf"
           CAVEAT="$FONT_DIR/Caveat-Regular.ttf"
 
-          FONTS=("$YOZAI" "$XIAOLAI" "$JASON" "$CAVEAT")
+          FONTS=("$STUDENT" "$LONGCANG" "$JASON" "$CAVEAT")
 
           # A real SFNT font starts with a binary tag (00010000 / 'true' /
           # 'OTTO' / 'wOFF'), never with '<' (HTML error page) or '{' (JSON
@@ -270,19 +272,19 @@ jobs:
             return 1
           }
 
-          # 悠哉手写体 — lxgw/yozai-font ships an asset named exactly like ours.
-          fetch_font "$YOZAI" \
-            "https://github.com/lxgw/yozai-font/releases/latest/download/Yozai-Regular.ttf" \
-            "https://cdn.jsdelivr.net/gh/lxgw/yozai-font@master/fonts/Yozai-Regular.ttf"
+          # 学生手写作业体 — default face *and* the universal CJK fallback, so it
+          # has to be present even when only Caveat or a custom font is picked.
+          fetch_font "$STUDENT" \
+            "https://github.com/mathhandwrite/fonts/releases/latest/download/StudentHand-Regular.ttf" \
+            "https://cdn.jsdelivr.net/gh/mathhandwrite/fonts@master/StudentHand-Regular.ttf"
 
-          # 小赖硬笔手写 — lxgw/kose-font; newer tags publish Xiaolai-Regular.ttf
-          # (proportional SC), older trees keep the XiaolaiSC-Regular name.
-          fetch_font "$XIAOLAI" \
-            "https://github.com/lxgw/kose-font/releases/latest/download/Xiaolai-Regular.ttf" \
-            "https://raw.githubusercontent.com/lxgw/kose-font/master/XiaolaiSC-Regular.ttf" \
-            "https://cdn.jsdelivr.net/gh/lxgw/kose-font@master/XiaolaiSC-Regular.ttf"
+          # 龙藏连笔行书 — Google Fonts "Long Cang" (ofl/longcang), single weight.
+          fetch_font "$LONGCANG" \
+            "https://github.com/google/fonts/raw/main/ofl/longcang/LongCang-Regular.ttf" \
+            "https://raw.githubusercontent.com/google/fonts/main/ofl/longcang/LongCang-Regular.ttf" \
+            "https://cdn.jsdelivr.net/gh/google/fonts@main/ofl/longcang/LongCang-Regular.ttf"
 
-          # 清松中性笔手写 — JasonHandwriting5 is the pen-stroke variant.
+          # 清松工整硬笔 — JasonHandwriting5 is the pen-stroke variant.
           fetch_font "$JASON" \
             "https://raw.githubusercontent.com/jasonhandwriting/JasonHandwriting/master/JasonHandwriting5.ttf" \
             "https://cdn.jsdelivr.net/gh/jasonhandwriting/JasonHandwriting@master/JasonHandwriting5.ttf"
@@ -307,7 +309,7 @@ jobs:
             echo "::error::handwriting font bootstrap failed — expected 4 bundled .ttf files"
             exit 1
           fi
-          echo "All 4 handwriting fonts verified (Yozai / Xiaolai / Jason / Caveat)."
+          echo "All 4 handwriting fonts verified (StudentHand / LongCang / Jason / Caveat)."
 
       - name: Run unit tests
         run: gradle testDebugUnitTest --stacktrace

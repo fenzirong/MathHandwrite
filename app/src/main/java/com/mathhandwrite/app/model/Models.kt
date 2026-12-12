@@ -34,17 +34,21 @@ enum class InkColor(val displayName: String, val argb: Int) {
  *
  * [assetFileName] points into `assets/fonts/`; `null` means the family is
  * resolved at runtime (system serif or a user-supplied file).
+ *
+ * v1.5.1: every family declares the same `cjkFallbackAsset`
+ * ([STUDENT_HAND]'s homework handwriting) so Latin-only faces and
+ * user-imported fonts never drop to a system sans-serif mid-sentence.
  */
 enum class HandwritingFont(
     val displayName: String,
     val assetFileName: String?,
-    val cjkFallbackAsset: String? = "Yozai-Regular.ttf"
+    val cjkFallbackAsset: String? = "StudentHand-Regular.ttf"
 ) {
-    PEN_YOZAI("悠哉手写体 (推荐)", "Yozai-Regular.ttf", "Yozai-Regular.ttf"),
-    PEN_XIAOLAI("小赖硬笔手写", "XiaolaiSC-Regular.ttf", "Yozai-Regular.ttf"),
-    PEN_JASON("清松中性笔手写", "JasonHandwriting-Regular.ttf", "Yozai-Regular.ttf"),
-    ENGLISH_CAVEAT("英文手写+中文硬笔", "Caveat-Regular.ttf", "Yozai-Regular.ttf"),
-    CUSTOM("自定义字体", null, "Yozai-Regular.ttf")
+    STUDENT_HAND("学生手写作业体 (推荐)", "StudentHand-Regular.ttf", "StudentHand-Regular.ttf"),
+    LONG_CANG("龙藏连笔行书", "LongCang-Regular.ttf", "StudentHand-Regular.ttf"),
+    PEN_JASON("清松工整硬笔", "JasonHandwriting-Regular.ttf", "StudentHand-Regular.ttf"),
+    ENGLISH_CAVEAT("英文手写+中文手写", "Caveat-Regular.ttf", "StudentHand-Regular.ttf"),
+    CUSTOM("自定义字体", null, "StudentHand-Regular.ttf")
 }
 
 /** Camera photo realism filter presets applied on top of rendered pages. */
@@ -69,11 +73,11 @@ enum class PhotoFilterPreset(val displayName: String) {
 data class RenderConfig(
     val paperStyle: PaperStyle = PaperStyle.LINED,
     val inkColor: InkColor = InkColor.BLACK_GEL,
-    val font: HandwritingFont = HandwritingFont.PEN_YOZAI,
+    val font: HandwritingFont = HandwritingFont.STUDENT_HAND,
     val customFontPath: String? = null,
     val fontSizeSp: Float = 24f,
     val lineSpacingMultiplier: Float = 1.65f,
-    val jitterIntensity: Float = 0.65f,
+    val jitterIntensity: Float = 0.72f,
     val paperTextureEnabled: Boolean = true,
     val inkWarpAndBleed: Boolean = true,
     val pageCurl3D: Boolean = true,

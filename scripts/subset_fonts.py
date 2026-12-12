@@ -35,11 +35,18 @@ DEFAULT_FONTS_DIR = os.path.join(
     PROJECT_ROOT, "app", "src", "main", "assets", "fonts"
 )
 
-# The three heavy handwriting faces. Caveat-Regular.ttf is already ~403 KB and is
-# deliberately left alone.
+# The three heavy Chinese handwriting faces. Caveat-Regular.ttf is already
+# ~403 KB and is deliberately left alone.
+#
+# Step 1 (font refresh): the cartoon/rounded XiaolaiSC and the Yozai default were
+# dropped in favour of two genuinely hand-written student faces —
+#   StudentHand-Regular.ttf  == SSYingFengShouXieTi (063-SSYingFengShouXieTi),
+#                               real gel-pen homework writing, 6763/6763 GB2312
+#   LongCang-Regular.ttf     == Google Fonts "Long Cang", thin flowing brush pen
+#                               script, 6763/6763 GB2312
 TARGET_FONTS = [
-    "Yozai-Regular.ttf",
-    "XiaolaiSC-Regular.ttf",
+    "StudentHand-Regular.ttf",
+    "LongCang-Regular.ttf",
     "JasonHandwriting-Regular.ttf",
 ]
 

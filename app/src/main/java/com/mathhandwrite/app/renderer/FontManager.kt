@@ -68,7 +68,7 @@ class FontManager(private val context: Context) {
      *
      * Resolution order:
      *  1. `cjkFallback` -> `config.font.cjkFallbackAsset` (default
-     *     `"Yozai-Regular.ttf"`), degrading through the other bundled
+     *     `"StudentHand-Regular.ttf"`), degrading through the other bundled
      *     handwriting CJK assets and finally [Typeface.SERIF].
      *  2. `primary` -> for [HandwritingFont.CUSTOM] `config.customFontPath`
      *     when that file exists; otherwise the family's bundled
@@ -243,12 +243,12 @@ class FontManager(private val context: Context) {
         const val TAG = "FontManager"
 
         /** Default handwriting CJK face; also the enum's default fallback. */
-        const val DEFAULT_CJK_ASSET = "Yozai-Regular.ttf"
+        const val DEFAULT_CJK_ASSET = "StudentHand-Regular.ttf"
 
-        /** Second-choice handwriting CJK face. */
-        const val SECONDARY_CJK_ASSET = "XiaolaiSC-Regular.ttf"
+        /** Second-choice handwriting CJK face (fluent running hand). */
+        const val SECONDARY_CJK_ASSET = "LongCang-Regular.ttf"
 
-        /** Third-choice handwriting CJK face. */
+        /** Third-choice handwriting CJK face (neat hard-pen hand). */
         const val TERTIARY_CJK_ASSET = "JasonHandwriting-Regular.ttf"
     }
 }

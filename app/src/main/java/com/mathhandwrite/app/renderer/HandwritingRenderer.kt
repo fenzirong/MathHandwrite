@@ -536,6 +536,15 @@ class HandwritingRenderer(private val context: Context) {
      * Chinese glyph with an English face yields the wrong advance and produces
      * ragged right edges.
      *
+     * A lone CJK *ideograph* is measured at [CJK_TRACKING_TIGHTEN] of its font
+     * advance. Chinese handwriting never sits on the font's full-width em box:
+     * a student writing quickly lets each character lean into the next, so a
+     * real notebook line is visibly tighter than a printed column of
+     * full-width blocks. Punctuation, kana and whitespace are exempt — they
+     * need their whole advance or sentence rhythm collapses. [MathLayoutEngine]
+     * applies the same factor to its own per-glyph cursor, so the reserved line
+     * width and the painted glyphs stay in lockstep.
+     *
      * Bold is a 4% size bump, never `isFakeBoldText`, which would smear the thin
      * gel-pen strokes the renderer is emulating.
      */
@@ -564,7 +573,8 @@ class HandwritingRenderer(private val context: Context) {
                 (isCjk(ch) || !paint.hasGlyph(ch.toString()))
             if (switched) paint.typeface = fallbackTypeface
             try {
-                width += paint.measureText(token, i, i + 1)
+                val cell = paint.measureText(token, i, i + 1)
+                width += if (isCjkIdeograph(ch)) cell * CJK_TRACKING_TIGHTEN else cell
                 val fm = paint.fontMetrics
                 ascent = max(ascent, -fm.ascent)
                 descent = max(descent, fm.descent)
@@ -579,6 +589,19 @@ class HandwritingRenderer(private val context: Context) {
             return TokenMetrics(width, 0f, 0f)
         }
         return TokenMetrics(width = width, ascent = ascent, descent = descent)
+    }
+
+    /**
+     * True for CJK **ideographs** only (Han characters) — the glyphs that get
+     * the tightened hand-written advance. CJK punctuation, kana, full-width
+     * forms and whitespace deliberately return `false` and keep their font
+     * advance.
+     */
+    private fun isCjkIdeograph(ch: Char): Boolean {
+        val code = ch.code
+        return (code in 0x4E00..0x9FFF) ||   // CJK Unified Ideographs
+            (code in 0x3400..0x4DBF) ||      // Extension A
+            (code in 0xF900..0xFAFF)         // Compatibility Ideographs
     }
 
     /**
@@ -1037,6 +1060,19 @@ class HandwritingRenderer(private val context: Context) {
 
         /** Bold is a 4% size bump instead of `isFakeBoldText`. */
         const val BOLD_SIZE_BUMP = 1.04f
+
+        /**
+         * Advance multiplier for a lone CJK ideograph: 0.93 shrinks the
+         * font's full-width em box by 7%.
+         *
+         * Real Chinese handwriting is written *inside* the em box, not edge to
+         * edge: a student's characters lean into their neighbours, which is
+         * what makes a notebook line look connected and fast instead of like a
+         * printed grid of isolated blocks. Kept in sync with
+         * `MathLayoutEngine`'s own tracking tighten factor so measured width and
+         * painted advance never disagree.
+         */
+        const val CJK_TRACKING_TIGHTEN = 0.93f
 
         /** Half-range of the per-atom ink alpha swing, around 232. */
         const val PRESSURE_ALPHA_RANGE = 12f

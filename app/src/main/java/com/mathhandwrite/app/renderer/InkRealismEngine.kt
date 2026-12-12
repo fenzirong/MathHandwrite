@@ -1,6 +1,7 @@
 package com.mathhandwrite.app.renderer
 
 import android.graphics.Bitmap
+import android.graphics.BlendMode
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
@@ -8,6 +9,7 @@ import android.graphics.PorterDuff
 import android.graphics.PorterDuffXfermode
 import android.graphics.Rect
 import android.graphics.RectF
+import android.os.Build
 import com.mathhandwrite.app.model.RenderConfig
 import kotlin.math.min
 import kotlin.math.pow
@@ -35,9 +37,19 @@ import kotlin.random.Random
  *     stroke is no longer a solid vector fill: the paper fibre bites holes in
  *     it exactly like real gel pen / ballpoint ink skipping over a tooth.
  *  3. **Physical ink-into-paper compositing** — the result is multiplied into
- *     the paper with [PorterDuff.Mode.MULTIPLY], so ink *absorbs* into the
- *     sheet: it darkens naturally where it crosses a ruled line or a fibre,
- *     instead of painting an opaque band over them.
+ *     the paper with the W3C multiply blend ([BlendMode.MULTIPLY] on API 29+),
+ *     so ink *absorbs* into the sheet: it darkens naturally where it crosses a
+ *     ruled line or a fibre, instead of painting an opaque band over them.
+ *
+ * **Compositing correctness note.** `PorterDuff.Mode.MULTIPLY` must never be
+ * used for this step. Skia's Porter-Duff variant computes
+ * `alpha_out = alpha_src * alpha_dst`, so every *transparent* pixel of the ink
+ * layer (`alpha_src = 0`) drives the destination to alpha 0 — i.e. it punches
+ * the paper background out to transparent/black and the page renders as "背景
+ * 无法加载". The W3C multiply formula used by [BlendMode.MULTIPLY]
+ * (`Sc*Dc + Sc*(1-Da) + Dc*(1-Sa)`) leaves the destination pixel completely
+ * untouched wherever the source is transparent, which is exactly what a
+ * background-preserving ink pass needs.
  *
  * Everything is deterministic: the same [RenderConfig.seed] and the same layer
  * contents always produce the same page.
@@ -101,6 +113,22 @@ object InkRealismEngine {
     private const val TAU = 6.2831855f
     private const val PI_F = 3.1415927f
 
+    // ------------------------------------------------------------------
+    // Ink-into-paper compositing
+    // ------------------------------------------------------------------
+
+    /**
+     * Ink alpha used by the API 26–28 fallback composite.
+     *
+     * Pre-Q there is no W3C [BlendMode], and `PorterDuff.Mode.MULTIPLY` is
+     * unusable on a transparent overlay (it computes
+     * `alpha_out = alpha_src * alpha_dst`, erasing the paper wherever the ink
+     * layer is empty). So the legacy path uses plain `SRC_OVER` at this alpha:
+     * the paper is preserved bit-for-bit and the ink merely sits a hair lighter,
+     * which reads as sharp gel ink rather than a printed overlay.
+     */
+    private const val LEGACY_INK_ALPHA = 240
+
     // ==================================================================
     // Public API
     // ==================================================================
@@ -114,8 +142,9 @@ object InkRealismEngine {
      *
      * When [RenderConfig.inkWarpAndBleed] is off (or
      * [RenderConfig.jitterIntensity] is below [WARP_MIN_INTENSITY]) the ink is
-     * laid down cleanly — still through [PorterDuff.Mode.MULTIPLY], because ink
-     * absorbing into paper is not optional physics.
+     * laid down cleanly — still through the background-preserving multiply
+     * described on [compositeMultiply], because ink absorbing into paper is not
+     * optional physics.
      */
     fun compositeInkOntoPaper(
         paperBitmap: Bitmap,
@@ -397,18 +426,40 @@ object InkRealismEngine {
     /**
      * Multiplies [ink] into [paper] over the `width x height` overlap.
      *
-     * [PorterDuff.Mode.MULTIPLY] is the whole point: where the ink layer is
-     * transparent the destination is untouched (so the paper keeps its own
-     * fibres and vignette), and where it is dark the paper is *darkened* rather
-     * than covered, so a ruled line still shows through the stroke it crosses.
+     * Where the ink layer is transparent the destination must stay byte-for-byte
+     * identical, so the paper keeps its own fibres, ruled lines and vignette;
+     * where it is dark the paper is *darkened* rather than covered, so a ruled
+     * line still shows through the stroke it crosses.
+     *
+     * Two completely different APIs are used because the Porter-Duff variant is
+     * unusable here:
+     *
+     *  - **API 29+** — [BlendMode.MULTIPLY], the W3C separable blend:
+     *    `Cr = Sc*Dc + Sc*(1-Da) + Dc*(1-Sa)`. A transparent source
+     *    (`Sa = 0`) contributes `Dc*1`, i.e. the destination is preserved
+     *    exactly. This is the only multiply that is safe for a transparent
+     *    overlay.
+     *  - **API 26–28** — [BlendMode] does not exist, so the pass degrades to a
+     *    plain `SRC_OVER` alpha composite at [LEGACY_INK_ALPHA]. No Porter-Duff
+     *    multiply is ever applied: that mode computes
+     *    `alpha_out = alpha_src * alpha_dst`, so each transparent ink pixel
+     *    (`alpha_src = 0`) would erase the paper to transparent/black — the
+     *    exact cause of the "无法加载背景" blank-page failure.
      */
     private fun compositeMultiply(paper: Bitmap, ink: Bitmap, width: Int, height: Int) {
         if (paper.isRecycled || ink.isRecycled) return
         runCatching {
             val canvas = Canvas(paper)
             val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
-            paint.alpha = 255
-            paint.xfermode = PorterDuffXfermode(PorterDuff.Mode.MULTIPLY)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                paint.alpha = 255
+                paint.blendMode = BlendMode.MULTIPLY
+            } else {
+                // No W3C multiply available: standard alpha compositing keeps
+                // the paper 100% intact under every transparent ink pixel.
+                paint.xfermode = null
+                paint.alpha = LEGACY_INK_ALPHA
+            }
             try {
                 if (ink.width == width && ink.height == height &&
                     paper.width == width && paper.height == height
@@ -420,7 +471,12 @@ object InkRealismEngine {
                     canvas.drawBitmap(ink, src, dst, paint)
                 }
             } finally {
-                paint.xfermode = null
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    paint.blendMode = null
+                } else {
+                    paint.xfermode = null
+                }
+                paint.alpha = 255
             }
         }
     }

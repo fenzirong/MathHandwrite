@@ -40,17 +40,42 @@ object MathLayoutEngine {
 
     // --- pen-physics constants (all scaled by the jitter intensity) ------
 
-    /** Per-character optical size swing: ±6% of the nominal size. */
-    private const val SIZE_VARIATION = 0.12f
+    /** Per-character optical size swing: ±8.5% of the nominal size. */
+    private const val SIZE_VARIATION = 0.17f
 
-    /** Per-character rotation swing: ±3.25°. */
-    private const val ROTATION_SWING_DEG = 6.5f
+    /** Per-character rotation swing: ±4.5°. */
+    private const val ROTATION_SWING_DEG = 9.0f
 
-    /** Per-character skew swing around the natural forward lean. */
-    private const val SKEW_SWING = 0.08f
+    /** Per-character skew swing around the natural forward lean: ±0.065. */
+    private const val SKEW_SWING = 0.065f
 
-    /** Per-character baseline bounce, as a fraction of the nominal size. */
-    private const val BASELINE_BOUNCE = 0.09f
+    /** Per-character baseline bounce: ±10.5% of the nominal size. */
+    private const val BASELINE_BOUNCE = 0.21f
+
+    /**
+     * Natural forward lean of a right-handed writer, before any per-character
+     * swing is added.
+     *
+     * A right hand pushes the nib away from the body, so upright homework is
+     * *always* slanted a little: `-0.065` is a ~3.7° forward lean, faint enough
+     * to read as a habit rather than as an italic face. Italic contexts keep
+     * the full [ITALIC_LEAN] (~10°), since that is deliberate emphasis.
+     */
+    private const val UPRIGHT_LEAN = -0.065f
+
+    /** Emphasis (italic) lean, applied unattenuated by the jitter intensity. */
+    private const val ITALIC_LEAN = -0.18f
+
+    /**
+     * Advance multiplier for a lone CJK ideograph; matches
+     * `HandwritingRenderer.CJK_TRACKING_TIGHTEN`.
+     *
+     * Chinese handwriting is written *inside* the full-width em box, so
+     * consecutive characters lean into each other instead of standing a full em
+     * apart. Without this the renderer still produces the tell-tale printed
+     * grid look even when every glyph comes from a real handwriting face.
+     */
+    private const val CJK_TRACKING_TIGHTEN = 0.93f
 
     /** Per-character tracking rhythm, as a fraction of the glyph advance. */
     private const val TRACKING_RHYTHM = 0.07f
@@ -64,14 +89,14 @@ object MathLayoutEngine {
     // --- ink / aspect physics -------------------------------------------
 
     /**
-     * Independent per-glyph **width** swing: ±5% of the letterform.
+     * Independent per-glyph **width** swing: ±7.5% of the letterform.
      *
      * Real handwriting never scales a letterform uniformly — a hurried `m` is
      * often wide and short, the next one narrow and tall, because the wrist
      * rotates slightly differently on every stroke. This is the horizontal half
      * of that variation, applied through [Paint.setTextScaleX].
      */
-    private const val WIDTH_SCALE_SWING = 0.10f
+    private const val WIDTH_SCALE_SWING = 0.15f
 
     /** Independent per-glyph **height** swing: ±5%, the vertical half. */
     private const val HEIGHT_SCALE_SWING = 0.10f
@@ -457,6 +482,19 @@ object MathLayoutEngine {
     }
 
     /**
+     * True for CJK **ideographs** only (Han characters) — the glyphs whose
+     * advance is tightened by [CJK_TRACKING_TIGHTEN]. CJK punctuation, kana,
+     * full-width forms and whitespace deliberately return `false` so they keep
+     * their full font advance.
+     */
+    private fun isCjkIdeograph(ch: Char): Boolean {
+        val code = ch.code
+        return (code in 0x4E00..0x9FFF) ||   // CJK Unified Ideographs
+            (code in 0x3400..0x4DBF) ||      // Extension A
+            (code in 0xF900..0xFAFF)         // Compatibility Ideographs
+    }
+
+    /**
      * Points `paint` at [fallbackTypeface] when [ch] cannot be drawn by the
      * current face.
      *
@@ -487,7 +525,7 @@ object MathLayoutEngine {
         // thin gel-pen strokes into a fat printed blob.
         val runSize = if (bold) size * BOLD_SIZE_BUMP else size
         paint.textSize = runSize
-        paint.textSkewX = if (italic) -0.18f else 0f
+        paint.textSkewX = if (italic) ITALIC_LEAN else 0f
         // Measurement is always taken at the nominal aspect ratio: the per-glyph
         // width/height swing is a *drawing* effect and must never move a box.
         paint.textScaleX = 1f
@@ -501,7 +539,10 @@ object MathLayoutEngine {
             val ch = text[i]
             val switched = switchToFallback(paint, ch, fallbackTypeface)
             try {
-                advance += paint.measureText(text, i, i + 1)
+                val cell = paint.measureText(text, i, i + 1)
+                // Must match drawRun's cursor step exactly, otherwise the painted
+                // line drifts out of the box this measurement reserved.
+                advance += if (isCjkIdeograph(ch)) cell * CJK_TRACKING_TIGHTEN else cell
                 val fm = paint.fontMetrics
                 ascent = max(ascent, -fm.ascent)
                 descent = max(descent, fm.descent)
@@ -516,18 +557,20 @@ object MathLayoutEngine {
     /**
      * Draws [text] one glyph at a time with natural pen physics:
      *
-     *  - optical size swing of ±6% ([SIZE_VARIATION]) so no two characters are
+     *  - optical size swing of ±8.5% ([SIZE_VARIATION]) so no two characters are
      *    stamped from the same mould;
-     *  - rotation swing of ±3.25° ([ROTATION_SWING_DEG]);
-     *  - a natural forward lean (`-0.18` italic, `-0.04` upright) plus a small
-     *    per-character skew swing ([SKEW_SWING]);
-     *  - a baseline bounce of ±4.5% of the size ([BASELINE_BOUNCE]);
+     *  - rotation swing of ±4.5° ([ROTATION_SWING_DEG]);
+     *  - a natural right-handed forward lean ([ITALIC_LEAN] `-0.18` italic,
+     *    [UPRIGHT_LEAN] `-0.065` upright) plus a per-character skew swing
+     *    ([SKEW_SWING]);
+     *  - a baseline bounce of ±10.5% of the size ([BASELINE_BOUNCE]);
      *  - a horizontal tracking rhythm of ±3.5% of the advance
      *    ([TRACKING_RHYTHM]);
-     *  - **independent** width and height swing of ±5% each
-     *    ([WIDTH_SCALE_SWING], [HEIGHT_SCALE_SWING]) — a hand never applies one
-     *    uniform scale factor, so a character can be wide and short or narrow
-     *    and tall;
+     *  - **independent** width and height swing ([WIDTH_SCALE_SWING],
+     *    [HEIGHT_SCALE_SWING]) — a hand never applies one uniform scale factor,
+     *    so a character can be wide and short or narrow and tall;
+     *  - a slightly tightened advance for lone CJK ideographs
+     *    ([CJK_TRACKING_TIGHTEN]) so Chinese flows like notebook writing;
      *  - an ink-absorption halo past [INK_BLEED_MIN_INTENSITY]: a 0.45px
      *    blurred under-pass at alpha [INK_BLEED_ALPHA], or a 0.35px offset
      *    restamp when no [BlurMaskFilter] is available;
@@ -568,7 +611,7 @@ object MathLayoutEngine {
         paint.getTextWidths(text, widths)
 
         val primaryTypeface = paint.typeface
-        val baseSkew = if (italic) -0.18f else -0.04f * jitter
+        val baseSkew = if (italic) ITALIC_LEAN else UPRIGHT_LEAN * jitter
         // Ink only soaks into the paper once the pen is behaving like a hand;
         // at zero jitter the caller is asking for mechanical output.
         val bleed = if (jitter >= INK_BLEED_MIN_INTENSITY) inkBleedFilter else null
@@ -652,7 +695,9 @@ object MathLayoutEngine {
             canvas.restore()
 
             if (switched) paint.typeface = primaryTypeface
-            cursor += advance
+            // Chinese sits *inside* its em box: pull lone ideographs tighter so
+            // a line reads as fast notebook handwriting, not a printed grid.
+            cursor += if (isCjkIdeograph(ch)) advance * CJK_TRACKING_TIGHTEN else advance
         }
 
         paint.alpha = 255

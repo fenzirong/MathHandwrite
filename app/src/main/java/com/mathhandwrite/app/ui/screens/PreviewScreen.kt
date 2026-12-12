@@ -551,7 +551,7 @@ private fun StylePanel(
         }
 
         Text(
-            text = "内置悠哉/小赖/清松 3 款真实硬笔手写体，英文与自定义字体自动补全中文硬笔字形",
+            text = "内置学生作业体/龙藏行书/清松硬笔 3 款真实中文手写体，英文与自定义字体自动补全中文手写字形",
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
